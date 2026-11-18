@@ -368,3 +368,104 @@ export async function reviseProject(prompt, manifest, relevantFiles, recentMessa
     
     return rawParsed;
 }
+
+
+
+
+export async function generateSingleFileFix({ targetFile, currentCode, errorMessage, stackTrace, allFiles }) {
+    const allPlannedFiles = Object.keys(allFiles || {}).map((path) => ({ path }));
+
+    const system = `You are an expert React and Tailwind CSS AI Debugger.
+Fix the compilation, syntax, missing-file, or runtime error in "${targetFile}".
+Return the complete, working file code inside the structured JSON schema.
+Rules:
+- Ensure all imports use valid relative paths matching the project files.
+- Ensure the component has a valid default export if it is a JSX/JS React component.
+- Use Tailwind CSS classes for styling.
+- Do NOT return empty code or placeholder comments.`;
+
+    const prompt = `Target File: ${targetFile}
+Error Message: ${errorMessage}
+Stack Trace: ${stackTrace || "N/A"}
+
+Available Project Files:
+${Object.keys(allFiles || {}).join("\n")}
+
+Current Content of ${targetFile} (may be empty or broken):
+\`\`\`
+${currentCode || "// Empty file"}
+\`\`\`
+
+Provide the complete, repaired code for ${targetFile}.`;
+
+    console.log(`[AI Debugger] Repairing ${targetFile}...`);
+
+    const { object } = await generateObject({
+        model,
+        schema: FileCodeSchema,
+        system,
+        prompt,
+        maxRetries: 2,
+        maxOutputTokens: 3000,
+    });
+
+    let code = normalizeContent(object.code);
+
+    if (code.trim().length === 0) {
+        throw new Error("AI Debugger returned empty code");
+    }
+
+    // Run your existing post-generation validator & auto-fixer
+    const validation = validateAndFixCode(code, targetFile, { allPlannedFiles });
+    code = validation.code;
+
+    console.log(`[AI Debugger] Repaired ${targetFile} (${code.length} chars)`);
+    return code;
+}
+
+
+
+// Inside services/project/services/ai.js
+import { generateText, Output } from "ai";
+import { z } from "zod";
+// Uses your existing model setup in ai.js
+
+const InlineEditSchema = z.object({
+  updatedFileCode: z
+    .string()
+    .describe("The complete, valid updated file code with only the highlighted selection modified."),
+  summary: z
+    .string()
+    .describe("A brief 1-sentence summary of what was changed."),
+});
+
+export async function generateInlineEdit({ filePath, fullCode, selectedCode, instruction }) {
+  const { output } = await generateText({
+    model: openrouter("google/gemini-2.5-flash"), // or your configured model variable in ai.js
+    output: Output.object({
+      schema: InlineEditSchema,
+    }),
+    system: `You are an expert React & Tailwind CSS inline code editor (like Cursor Cmd+K / Codex).
+Modify ONLY the highlighted snippet inside the provided file according to the user's instruction.
+Rules:
+- Keep all surrounding imports, exports, state, and unrelated JSX completely intact.
+- Return the complete, runnable file code in 'updatedFileCode'.
+- Ensure valid JSX syntax and default exports are preserved.`,
+    prompt: `File: ${filePath}
+
+Highlighted Selection to Modify:
+\`\`\`jsx
+${selectedCode}
+\`\`\`
+
+User Instruction:
+${instruction}
+
+Full File Context:
+\`\`\`jsx
+${fullCode}
+\`\`\``,
+  });
+
+  return output;
+}

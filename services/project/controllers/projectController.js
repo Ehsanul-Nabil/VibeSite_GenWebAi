@@ -380,3 +380,35 @@ export async function getPublicProject(req, res){
     });
 }
 
+
+
+// Inside services/project/controllers/projectController.js
+import { generateInlineEdit } from "../services/ai.js";
+
+export const inlineEditCode = async (req, res) => {
+  try {
+    const { filePath, fullCode, selectedCode, instruction } = req.body;
+
+    if (!fullCode || !selectedCode || !instruction) {
+      return res.status(400).json({ message: "Missing required fields." });
+    }
+
+    console.log(`[AI Inline Edit] Editing ${filePath}...`);
+
+    const result = await generateInlineEdit({
+      filePath: filePath || "/App.js",
+      fullCode,
+      selectedCode,
+      instruction,
+    });
+
+    console.log(`[AI Inline Edit] Completed ${filePath}: ${result.summary}`);
+
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("[AI Inline Edit Error]:", error);
+    return res.status(500).json({
+      message: error.message || "Failed to apply inline AI edit.",
+    });
+  }
+};
