@@ -6,10 +6,11 @@ import {
     deleteProject, 
     updateProjectFiles, 
     publishProject, 
-    getPublicProject 
+    getPublicProject,
+    inlineEditCode
 } from "../controllers/projectController.js";
 import { authMiddleware } from "../authMiddleware/authMiddleware.js";
-import { chat } from "../controllers/chatController.js";
+import { chat,autoFixError } from "../controllers/chatController.js";
 
 const projectRouter = Router();
 
@@ -26,5 +27,10 @@ projectRouter.delete("/:id", deleteProject);
 projectRouter.put("/:id/files", updateProjectFiles);
 projectRouter.post("/:id/publish", publishProject);
 projectRouter.post("/:id/chat", chat);
+projectRouter.post("/:id/autofix", autoFixError);
+
+// Add alongside your existing routes (e.g. router.post("/autofix", ...))
+projectRouter.post("/inline-edit", inlineEditCode);
+
 
 export default projectRouter;
