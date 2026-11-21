@@ -8,6 +8,8 @@ import PublishPage from './pages/PublishPage';
 import Dashboard from './pages/Dashboard';
 import Pricing from './pages/Pricing';
 import { AuthLayout } from './components/layout/Layout';
+import Marketplace from './pages/MarketPlace';
+import ListingDetailPage from './components/marketplace/ListingDetailsPage';
 
 const App = () => {
   return (
@@ -22,9 +24,11 @@ const App = () => {
         <Route path='/generate' element={<Generate />} />
         {/* <Route path='/dashboard' element={userData?<Dashboard/>:<Home/>}/> */}
         <Route path='/dashboard' element={<Dashboard/>}  />
+        <Route path="/marketplace" element={<Marketplace />} />
         <Route path='/builder/:id' element={<BuilderPage />} />
         <Route path='/preview/:id' element={<PreviewPage />} />
         <Route path='/pricing' element={<Pricing/>} />
+        <Route path="/marketplace/:id" element={<ListingDetailPage />} />
       </Route>
 
 

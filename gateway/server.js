@@ -57,6 +57,24 @@ app.use("/api/payment",createProxyMiddleware({
   }
 ));
 
+
+app.use(
+  "/api/marketplace",
+  createProxyMiddleware({
+    target: "http://localhost:4004",
+    changeOrigin: true,
+    pathRewrite: (path) => `/api/marketplace${path}`,
+  })
+);
+
+app.use(
+  createProxyMiddleware({
+    target: process.env.AGENT_SERVICE_URL || "http://localhost:8000",
+    changeOrigin: true,
+    pathFilter: ["/api/agent", "/api/chat", "/api/integrations"],
+  })
+);
+
 const port = process.env.PORT || 3000;
 
 app.listen(port, () => {
