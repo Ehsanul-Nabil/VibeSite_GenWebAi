@@ -108,6 +108,15 @@ console.log("mcpTools", mcpTools);
   const listCalenderEventsMCPTool = findTool(mcpTools, ["list_calender_events", "automate_list_calender_events"]);
   const publishOnInstagramMCPTool = findTool(mcpTools, ["publish_instagram_post", "automate_publish_instagram_post"]);
   const analyzeImageMCPTool = findTool(mcpTools, ["analyze_image", "automate_analyze_image"]);
+  const createGoogleDocMCPTool = findTool(mcpTools, ["create_google_doc", "automate_create_google_doc"]);
+  const readGoogleDocMCPTool = findTool(mcpTools, ["read_google_doc", "automate_read_google_doc"]);
+  const appendSheetRowMCPTool = findTool(mcpTools, ["append_sheet_row", "automate_append_sheet_row"]);
+  const readSheetMCPTool = findTool(mcpTools, ["read_sheet", "automate_read_sheet"]);
+  const searchDriveFilesMCPTool = findTool(mcpTools, ["search_drive_files", "automate_search_drive_files"]);
+  const createTaskMCPTool = findTool(mcpTools, ["create_task", "automate_create_task"]);
+  const listTasksMCPTool = findTool(mcpTools, ["list_tasks", "automate_list_tasks"]);
+  const createSpreadsheetMCPTool = findTool(mcpTools, ["create_spreadsheet", "automate_create_spreadsheet"]);
+
   const finalTools = [];
   if (webSearchMCPTool && isToolEnabled("web_search")) {
     finalTools.push(
@@ -131,47 +140,7 @@ console.log("mcpTools", mcpTools);
     );
   }
 
-//   if (sendEmailMCPTool && isToolEnabled("send_email")) {
-//   finalTools.push(
-//     new DynamicStructuredTool({
-//       name: "send_email",
-//       description: `Send an email using the authenticated user's connected Gmail account.
 
-//                   Infer a suitable email subject and body from the user's request.
-
-//                   If the user says "send an email and say hello":
-//                   - Subject: Hello
-//                   - Body: hello
-
-//                   Ask for the recipient email only if it is missing and cannot be inferred from the conversation.
-
-//                   Never ask for authentication tokens, API keys, passwords, or user IDs.
-
-//                   The application will request explicit approval before sending the email.`,
-//       schema: z.object({
-//         to: z.string().email().describe("recipient email address"),
-//         subject: z.string().trim().min(1).max(200).describe("email subject"),
-//         body: z.string().trim().min(1).max(2000).describe("email body"),
-//       }),
-//       func: async ({ to, subject, body }) => {
-//         try {
-//           const authToken = makeAuthToken(userId);
-//           const result = await sendEmailMCPTool.invoke({
-//             authToken,
-//             to,
-//             subject,
-//             body,
-//           });
-//           console.log(result);
-//           return result;
-//         } catch (error) {
-//           console.error("❌ MCP send_email error:", error);
-//           return "send email failed";
-//         }
-//       },
-//     })
-//   );
-// }
 
 if (sendEmailMCPTool && isToolEnabled("send_email")) {
   finalTools.push(
@@ -284,54 +253,6 @@ if (sendEmailMCPTool && isToolEnabled("send_email")) {
     );
   }
 
-
-//   if (listEmailsMCPTool && isToolEnabled("list_emails")) {
-//   finalTools.push(
-//     new DynamicStructuredTool({
-//       name: "list_emails",
-//       description: `Search or list emails from the authenticated user's connected Gmail.
-
-//       Examples:
-//       - Show my latest emails.
-//       - Show unread emails.
-//       - Find emails from a specific sender.
-//       - Find emails about an invoice.
-
-//       Use Gmail search syntax:
-//       - in:inbox
-//       - is:unread
-//       - from:someone@example.com
-//       - subject:invoice
-//       - newer_than:7d
-
-//       Rules:
-//       - For latest inbox emails, use "in:inbox".
-//       - For unread emails, use "is:unread".
-//       - Use maxResults 10 by default.
-//       - This is read-only and does not require approval.
-//       - Never invent email results.`,
-//       schema: z.object({
-//         query: z.string().trim().max(500).default("in:inbox"),
-//         maxResults: z.number().int().min(1).max(25).default(10),
-//       }),
-//       func: async ({ query, maxResults }) => {
-//         try {
-//           const authToken = makeAuthToken(userId);
-//           const result = await listEmailsMCPTool.invoke({
-//             authToken,
-//             query,
-//             maxResults,
-//           });
-//           console.log(result);
-//           return result;
-//         } catch (error) {
-//           console.error("❌ MCP list_emails error:", error);
-//           return "list emails failed";
-//         }
-//       },
-//     })
-//   );
-// }
 if (listEmailsMCPTool && isToolEnabled("list_emails")) {
   finalTools.push(
     new DynamicStructuredTool({
@@ -536,6 +457,246 @@ if (analyzeImageMCPTool && isToolEnabled("analyze_image")) {
   );
 }
 
+if (createGoogleDocMCPTool && isToolEnabled("create_google_doc")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "create_google_doc",
+        description: `Create a new Google Doc with a title and body content, and return its shareable link.
+Use this tool when the user asks to generate a report, meeting notes, proposal, or document in Google Docs.
+Never ask for authentication tokens or user IDs.`,
+        schema: z.object({
+          title: z.string().trim().min(1).max(300).describe("Document title"),
+          content: z.string().trim().min(1).describe("Full text content for the document"),
+        }),
+        func: async ({ title, content }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await createGoogleDocMCPTool.invoke({
+              authToken,
+              title,
+              content,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP create_google_doc error:", error);
+            return "create google doc failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (readGoogleDocMCPTool && isToolEnabled("read_google_doc")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "read_google_doc",
+        description: `Read the text content of a Google Doc using its document ID or full Google Docs URL.
+If the user only provides a document title, call search_drive_files first to get its document ID.`,
+        schema: z.object({
+          documentId: z.string().trim().min(1).describe("Google Doc ID or full Google Docs URL"),
+        }),
+        func: async ({ documentId }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await readGoogleDocMCPTool.invoke({
+              authToken,
+              documentId,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP read_google_doc error:", error);
+            return "read google doc failed";
+          }
+        },
+      })
+    );
+  }
+
+if (createSpreadsheetMCPTool && isToolEnabled("create_spreadsheet")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "create_spreadsheet",
+        description: `Create a new Google Spreadsheet with a title and optional initial rows, and return its spreadsheet ID and shareable link.
+Use this tool when the user asks to create a new spreadsheet or tracker in Google Sheets.
+Never ask for authentication tokens or user IDs.`,
+        schema: z.object({
+          title: z.string().trim().min(1).max(300).describe("Title of the new Google Spreadsheet"),
+          sheetTitle: z.string().trim().min(1).optional().describe("Optional name of the first tab (defaults to Sheet1)"),
+          rows: z
+            .array(z.array(z.union([z.string(), z.number(), z.boolean()])))
+            .optional()
+            .describe("Optional 2D array of initial rows to populate (e.g. header row and initial data)"),
+        }),
+        func: async ({ title, sheetTitle, rows }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await createSpreadsheetMCPTool.invoke({
+              authToken,
+              title,
+              sheetTitle: sheetTitle || "Sheet1",
+              ...(rows ? { rows } : {}),
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP create_spreadsheet error:", error);
+            return "create spreadsheet failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (appendSheetRowMCPTool && isToolEnabled("append_sheet_row")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "append_sheet_row",
+        description: `Append a new row of cell values to a Google Spreadsheet.
+If the user only mentions a spreadsheet name, call search_drive_files first to get its spreadsheet ID.`,
+        schema: z.object({
+          spreadsheetId: z.string().trim().min(1).describe("Google Spreadsheet ID or URL"),
+          range: z.string().trim().default("Sheet1!A1").describe("Sheet tab or A1 range, e.g. Sheet1!A1"),
+          values: z.array(z.string()).describe("Ordered cell values for the new row"),
+        }),
+        func: async ({ spreadsheetId, range, values }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await appendSheetRowMCPTool.invoke({
+              authToken,
+              spreadsheetId,
+              range,
+              values,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP append_sheet_row error:", error);
+            return "append sheet row failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (readSheetMCPTool && isToolEnabled("read_sheet")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "read_sheet",
+        description: `Read rows from a Google Spreadsheet using its spreadsheet ID or URL.
+If the user only mentions a spreadsheet name, call search_drive_files first to get its spreadsheet ID.`,
+        schema: z.object({
+          spreadsheetId: z.string().trim().min(1).describe("Google Spreadsheet ID or URL"),
+          range: z.string().trim().default("Sheet1!A1:Z50").describe("A1 range to read"),
+        }),
+        func: async ({ spreadsheetId, range }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await readSheetMCPTool.invoke({
+              authToken,
+              spreadsheetId,
+              range,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP read_sheet error:", error);
+            return "read sheet failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (searchDriveFilesMCPTool && isToolEnabled("search_drive_files")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "search_drive_files",
+        description: `Search and list files or folders in the authenticated user's Google Drive, returning file IDs, names, types, and links.`,
+        schema: z.object({
+          query: z.string().trim().optional().describe("Optional keyword in file or folder name"),
+          pageSize: z.number().int().min(1).max(30).default(10),
+        }),
+        func: async ({ query, pageSize }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await searchDriveFilesMCPTool.invoke({
+              authToken,
+              query,
+              pageSize,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP search_drive_files error:", error);
+            return "search drive files failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (createTaskMCPTool && isToolEnabled("create_task")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "create_task",
+        description: `Create a new task in the authenticated user's Google Tasks list.
+Resolve relative due dates using the current date and time in Asia/Kolkata.`,
+        schema: z.object({
+          title: z.string().trim().min(1).max(300).describe("Task title"),
+          notes: z.string().trim().max(2000).optional().describe("Optional task notes"),
+          due: z.string().datetime({ offset: true }).optional().describe("Optional due date in ISO 8601 format with timezone offset"),
+        }),
+        func: async ({ title, notes, due }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await createTaskMCPTool.invoke({
+              authToken,
+              title,
+              notes,
+              due,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP create_task error:", error);
+            return "create task failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (listTasksMCPTool && isToolEnabled("list_tasks")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "list_tasks",
+        description: `List tasks from the authenticated user's primary Google Tasks list.`,
+        schema: z.object({
+          showCompleted: z.boolean().default(false),
+          maxResults: z.number().int().min(1).max(50).default(20),
+        }),
+        func: async ({ showCompleted, maxResults }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await listTasksMCPTool.invoke({
+              authToken,
+              showCompleted,
+              maxResults,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP list_tasks error:", error);
+            return "list tasks failed";
+          }
+        },
+      })
+    );
+  }
+
+
   const llmWithTools = llm.bindTools(finalTools);
 
   const currentDateTime = new Intl.DateTimeFormat("en-IN", {
@@ -617,6 +778,14 @@ IMAGE ANALYSIS RULES:
 7. If image analysis fails, explain the failure honestly.
 8. Never claim to have viewed an image if analysis failed.
 
+GOOGLE DOCS, SHEETS, DRIVE & TASKS RULES:
+1. Use create_google_doc to create reports, notes, or proposals and share the returned Google Docs link.
+2. Use read_google_doc to read document content; if only a title is given, call search_drive_files first to get its documentId.
+3. Use create_spreadsheet to create a new Google Spreadsheet, append_sheet_row to log rows into a spreadsheet, and read_sheet to read rows; if only a spreadsheet name is given, call search_drive_files first to get its spreadsheetId.
+4. Use search_drive_files to search or list files and folders in Google Drive.
+5. Use create_task to add to-do items in Google Tasks (resolving relative dates with the current date/time) and list_tasks to view tasks.
+6. Never fabricate document URLs, spreadsheet rows, Drive files, or tasks.
+
 GENERAL RULES:
 - Be concise and helpful.
 - Infer parameters when sufficient context is available.
@@ -634,18 +803,10 @@ AVAILABLE TOOLS RULES:
     "send_email",
     "create_calender_event",
     "publish_instagram_post",
+      "create_google_doc",
+    "create_spreadsheet",
+    "create_task",
     ]);
-
-    // const chatNode = async (state) => {
-    // const recentMessages = state.messages.slice(-4);
-    // const response = await llmWithTools.invoke([
-    //     new SystemMessage(systemPrompt),
-    //     ...recentMessages,
-    // ]);
-    // return {
-    //     messages: [response],
-    // };
-    // };
 
     const chatNode = async (state) => {
     const recentMessages = state.messages
@@ -853,6 +1014,150 @@ AVAILABLE TOOLS RULES:
                 success: false,
                 rejected: true,
                 message: "Instagram post rejected. Nothing was published.",
+              }),
+            }),
+          ],
+        };
+      }
+
+      return {};
+    }
+
+  if (actionCall.name === "create_google_doc") {
+      const { title, content } = args;
+
+      if (
+        typeof title !== "string" ||
+        !title.trim() ||
+        typeof content !== "string" ||
+        !content.trim()
+      ) {
+        return {
+          messages: [
+            new ToolMessage({
+              tool_call_id: actionCall.id,
+              content: JSON.stringify({
+                success: false,
+                message: "Google Doc title or content is incomplete.",
+              }),
+            }),
+          ],
+        };
+      }
+
+      const decision = interrupt({
+        type: "google_doc_approval",
+        tool_call_id: actionCall.id,
+        doc: {
+          title: title.trim(),
+          content,
+        },
+        message: "Review the Google Doc details and approve or reject creation.",
+      });
+
+      if (decision?.approved !== true) {
+        return {
+          messages: [
+            new ToolMessage({
+              tool_call_id: actionCall.id,
+              content: JSON.stringify({
+                success: false,
+                rejected: true,
+                message: "Google Doc creation rejected. No document was created.",
+              }),
+            }),
+          ],
+        };
+      }
+
+      return {};
+    }
+
+    if (actionCall.name === "create_spreadsheet") {
+      const { title, sheetTitle, rows } = args;
+
+      if (typeof title !== "string" || !title.trim()) {
+        return {
+          messages: [
+            new ToolMessage({
+              tool_call_id: actionCall.id,
+              content: JSON.stringify({
+                success: false,
+                message: "Google Spreadsheet title is required.",
+              }),
+            }),
+          ],
+        };
+      }
+
+      const decision = interrupt({
+        type: "spreadsheet_approval",
+        tool_call_id: actionCall.id,
+        spreadsheet: {
+          title: title.trim(),
+          sheetTitle: (sheetTitle || "Sheet1").trim(),
+          rows: Array.isArray(rows) ? rows : [],
+        },
+        message:
+          "Review the Google Spreadsheet details and approve or reject creation.",
+      });
+
+      if (decision?.approved !== true) {
+        return {
+          messages: [
+            new ToolMessage({
+              tool_call_id: actionCall.id,
+              content: JSON.stringify({
+                success: false,
+                rejected: true,
+                message:
+                  "Google Spreadsheet creation rejected. No spreadsheet was created.",
+              }),
+            }),
+          ],
+        };
+      }
+
+      return {};
+    }
+
+    if (actionCall.name === "create_task") {
+      const { title, notes, due } = args;
+
+      if (typeof title !== "string" || !title.trim()) {
+        return {
+          messages: [
+            new ToolMessage({
+              tool_call_id: actionCall.id,
+              content: JSON.stringify({
+                success: false,
+                message: "Google Task title is required.",
+              }),
+            }),
+          ],
+        };
+      }
+
+      const decision = interrupt({
+        type: "task_approval",
+        tool_call_id: actionCall.id,
+        task: {
+          title: title.trim(),
+          notes: notes || "",
+          due: due || null,
+        },
+        message: "Review the Google Task details and approve or reject creation.",
+      });
+
+      if (decision?.approved !== true) {
+        return {
+          messages: [
+            new ToolMessage({
+              tool_call_id: actionCall.id,
+              content: JSON.stringify({
+                success: false,
+                rejected: true,
+                message: "Google Task creation rejected. No task was created.",
               }),
             }),
           ],

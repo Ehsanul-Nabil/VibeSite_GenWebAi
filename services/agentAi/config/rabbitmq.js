@@ -17,7 +17,11 @@ export async function connect() {
   isConnecting = true;
 
   try {
-    // Add heartbeat parameter to keep idle TCP connections alive
+    const RABBITMQ_URL = process.env.RABBIT_URL;
+    if (!RABBITMQ_URL) {
+      throw new Error("RABBIT_URL is not defined in environment variables");
+    }
+
     connection = await amqp.connect(RABBITMQ_URL, { heartbeat: 60 });
 
     // Catch connection errors to prevent unhandled node exceptions (ECONNRESET)

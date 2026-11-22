@@ -2,6 +2,7 @@ import Agent from "../models/agent.model.js";
 
 export const createAgent = async (req, res) => {
   try {
+    console.log("hell0")
     const { name, knowledgeBase, instructions, tools } = req.body;
     if (!name || !knowledgeBase || !instructions || !tools) {
       return res.status(400).json({ message: "send all details" });

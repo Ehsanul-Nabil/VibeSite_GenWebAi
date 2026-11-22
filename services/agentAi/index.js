@@ -9,6 +9,7 @@ import { connect as connectRabbitMQ } from "./config/rabbitmq.js";
 import agentRouter from "./routes/agent.routes.js";
 import chatRouter from "./routes/chat.routes.js";
 import integrationRouter from "./routes/integration.routes.js";
+import ragRoutes from "./routes/rag.routes.js";
 
 const app = express();
 const port = process.env.PORT || 8000;
@@ -25,6 +26,7 @@ app.use(cookieParser());
 app.use("/api/agent", agentRouter);
 app.use("/api/chat", chatRouter);
 app.use("/api/integrations", integrationRouter);
+app.use("/api/rag", ragRoutes);
 
 app.listen(port, async () => {
   await connectDb();

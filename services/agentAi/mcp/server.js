@@ -20,6 +20,13 @@ import { google } from "googleapis";
 import connectDb from "../config/db.js";
 import Integration from "../models/integration.model.js";
 import { decrypt } from "../config/encrypt-decrypt.js";
+google.options({
+  retry: true,
+  retryConfig: {
+    retry: 3,
+    noResponseRetries: 3,
+  },
+});
 
 const server = new McpServer({
   name: "automate-ai-mcp-server",
@@ -112,81 +119,6 @@ server.registerTool(
 );
 
 
-//send Mail
-// server.registerTool(
-//   "send_email",
-//   {
-//     description:
-//       "Send an email through the authenticated user's connected Gmail account. Only execute after explicit user approval.",
-//     inputSchema: z.object({
-//       authToken: z.string().min(1),
-//       to: z.string().email(),
-//       subject: z.string().trim().min(1).max(200),
-//       body: z.string().trim().min(1).max(2000),
-//     }),
-//   },
-//   async ({ authToken, to, subject, body }) => {
-//     try {
-//       const userId = verifyAuthToken(authToken);
-//       const oauthClient = await getGoogleOauthClient(userId, "gmail");
-
-//       const gmail = google.gmail({
-//         version: "v1",
-//         auth: oauthClient,
-//       });
-
-//       const base64Subject = Buffer.from(subject, "utf8").toString("base64");
-//       const encodedSubject = `=?utf-8?B?${base64Subject}?=`;
-
-//       const emailLines = [
-//         `To: ${to}`,
-//         `Subject: ${encodedSubject}`,
-//         "MIME-Version: 1.0",
-//         "Content-Type: text/plain; charset=utf-8",
-//         "Content-Transfer-Encoding: base64",
-//         "",
-//         Buffer.from(body, "utf8").toString("base64"),
-//       ];
-
-//       const rawEmail = emailLines.join("\r\n");
-//       const encodedMessage = Buffer.from(rawEmail, "utf8")
-//         .toString("base64url")
-//         // .replace(/\+/g, "-")
-//         // .replace(/\//g, "_")
-//         // .replace(/=+$/, "");
-
-//       const response = await gmail.users.messages.send({
-//         userId: "me",
-//         requestBody: { raw: encodedMessage },
-//       });
-
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: JSON.stringify({
-//               success: true,
-//               message: "email sent Successfully",
-//               messageId: response?.data?.id,
-//               recipient: to,
-//               subject,
-//             }),
-//           },
-//         ],
-//       };
-//     } catch (error) {
-//       console.error(error);
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: "send email failed",
-//           },
-//         ],
-//       };
-//     }
-//   }
-// );
 //send Mail Gemini
 server.registerTool(
   "send_email",
@@ -274,6 +206,7 @@ server.registerTool(
     }
   }
 );
+
 
 server.registerTool(
   "create_calender_event",
@@ -372,91 +305,7 @@ server.registerTool(
   }
 );
 
-//List Mail
-// server.registerTool(
-//   "list_emails",
-//   {
-//     description:
-//       "List or search emails from the authenticated user's Gmail account.",
-//     inputSchema: z.object({
-//       authToken: z.string().min(1),
-//       query: z.string().trim().max(500).default("in:inbox"),
-//       maxResults: z.number().int().min(1).max(25).default(10),
-//     }),
-//   },
-//   async ({ authToken, query, maxResults }) => {
-//     try {
-//       const userId = verifyAuthToken(authToken);
-//       const oauthClient = await getGoogleOauthClient(userId, "gmail");
 
-//       const gmail = google.gmail({
-//         version: "v1",
-//         auth: oauthClient,
-//       });
-
-//       const listResponse = await gmail.users.messages.list({
-//         userId: "me",
-//         q: query,
-//         maxResults,
-//       });
-
-//       const messagesRef = listResponse.data.messages || [];
-
-//       const emails = await Promise.all(
-//         messagesRef.map(async (ref) => {
-//           const response = await gmail.users.messages.get({
-//             id: ref.id,
-//             userId: "me",
-//             format: "metadata",
-//             metadataHeaders: ["From", "To", "Subject", "Date"],
-//           });
-
-//           const message = response?.data;
-//           const headers = message?.payload?.headers || [];
-//           // const getHeader = (hdrs, name) =>
-//           //   hdrs.find((h) => h.name?.toLowerCase() === name.toLowerCase())
-//           //     ?.value || "";
-
-//           return {
-//             id: message.id,
-//             threadId: message.threadId,
-//             from: getHeader(headers, "From"),
-//             to: getHeader(headers, "To"),
-//             subject: getHeader(headers, "Subject") || "(No subject)",
-//             date: getHeader(headers, "Date"),
-//             snippet: message.snippet || "",
-//             unread: (message.labelIds || []).includes("UNREAD"),
-//           };
-//         })
-//       );
-
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: JSON.stringify({
-//               success: true,
-//               query,
-//               count: emails.length,
-//               nextPageToken: listResponse.data.nextPageToken || null,
-//               emails,
-//             }),
-//           },
-//         ],
-//       };
-//     } catch (error) {
-//       console.error(error);
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: `list emails failed ${error}`,
-//           },
-//         ],
-//       };
-//     }
-//   }
-// );
 // List Mail Gemini
 server.registerTool(
   "list_emails",
@@ -634,113 +483,6 @@ server.registerTool(
   }
 );
 
-// server.registerTool(
-//   "publish_instagram_post",
-//   {
-//     description:
-//       "Publish an image to the authenticated user's connected Instagram account.",
-//     inputSchema: z.object({
-//       authToken: z.string().min(1),
-//       imageUrl: z
-//         .string()
-//         .url()
-//         .refine((url) => url.startsWith("https://")),
-//       caption: z.string().trim().max(2200).optional(),
-//     }),
-//   },
-//   async ({ authToken, imageUrl, caption }) => {
-//     try {
-//       const userId = verifyAuthToken(authToken);
-//       await connectDb();
-//       const integration = await Integration.findOne({
-//         userId,
-//         provider: "instagram",
-//         services: "instagram",
-//         status: "connected",
-//       }).select(
-//         "+tokens.accessToken providerAccountId account.username tokens.expiresAt"
-//       );
-
-//       if (!integration?.tokens?.accessToken || !integration?.providerAccountId) {
-//         throw new Error(
-//           "instagram is not connected or its access token is unavailable."
-//         );
-//       }
-
-//       const access_token = decrypt(integration?.tokens?.accessToken);
-//       const graphVersion = process.env.INSTAGRAM_GRAPH_VERSION;
-//       const graphUrl = `https://graph.instagram.com/${graphVersion}`;
-
-//       const response = await axios.post(
-//         `${graphUrl}/${integration.providerAccountId}/media`,
-//         null,
-//         {
-//           params: { image_url: imageUrl, caption, access_token },
-//         }
-//       );
-
-//       console.error("insta response", response);
-//       const creationId = response.data?.id;
-
-//       let isReady = false;
-
-//       for (let attempt = 0; attempt < 10; attempt++) {
-//         const statusResponse = await axios.get(`${graphUrl}/${creationId}`, {
-//           params: { fields: "status_code", access_token },
-//         });
-
-//         if (statusResponse.data?.status_code === "FINISHED") {
-//           isReady = true;
-//           break;
-//         }
-
-//         await new Promise((r) => setTimeout(r, 3000));
-//       }
-
-//       if (!isReady) {
-//         return {
-//           content: [
-//             {
-//               type: "text",
-//               text: "Instagram media processing timeout.",
-//             },
-//           ],
-//         };
-//       }
-
-//       const publishResponse = await axios.post(
-//         `${graphUrl}/${integration.providerAccountId}/media_publish`,
-//         null,
-//         {
-//           params: { creation_id: creationId, access_token },
-//         }
-//       );
-
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: JSON.stringify({
-//               success: true,
-//               mediaId: publishResponse.data?.id,
-//               caption,
-//             }),
-//           },
-//         ],
-//       };
-//     } catch (error) {
-//       console.error(error);
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: `instagram publishing failed ${error}`,
-//           },
-//         ],
-//       };
-//     }
-//   }
-// );
 
 server.registerTool(
   "publish_instagram_post",
@@ -977,6 +719,519 @@ IMPORTANT:
           {
             type: "text",
             text: `image analysis failed ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// ==================== Google Docs ====================
+
+//create_google_doc
+server.registerTool(
+  "create_google_doc",
+  {
+    description:
+      "Create a new Google Doc with a title and body content, and return its shareable link.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      title: z.string().trim().min(1).max(300),
+      content: z.string().trim().min(1),
+    }),
+  },
+  async ({ authToken, title, content }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_docs");
+
+      const docs = google.docs({ version: "v1", auth: oauthClient });
+      const created = await docs.documents.create({
+        requestBody: { title },
+      });
+
+      const documentId = created.data.documentId;
+
+      if (content) {
+        await docs.documents.batchUpdate({
+          documentId,
+          requestBody: {
+            requests: [
+              {
+                insertText: {
+                  location: { index: 1 },
+                  text: content,
+                },
+              },
+            ],
+          },
+        });
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              message: "Google Doc created successfully.",
+              documentId,
+              title,
+              url: `https://docs.google.com/document/d/${documentId}/edit`,
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `create google doc failed: ${error.message}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+//read_google_doc
+server.registerTool(
+  "read_google_doc",
+  {
+    description:
+      "Read the text content of a Google Doc using its document ID or full Google Docs URL.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      documentId: z.string().trim().min(1),
+    }),
+  },
+  async ({ authToken, documentId }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_docs");
+
+      const cleanId =
+        documentId.match(/\/d\/([a-zA-Z0-9-_]+)/)?.[1] || documentId.trim();
+
+      const docs = google.docs({ version: "v1", auth: oauthClient });
+      const res = await docs.documents.get({ documentId: cleanId });
+
+      const elements = res.data.body?.content || [];
+      const text = elements
+        .map(
+          (el) =>
+            el.paragraph?.elements
+              ?.map((e) => e.textRun?.content || "")
+              .join("") || ""
+        )
+        .join("");
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              documentId: cleanId,
+              title: res.data.title,
+              content: text.trim(),
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `read google doc failed: ${error.message}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// ==================== Google Sheets ====================
+
+//create_spreadsheet
+server.registerTool(
+  "create_spreadsheet",
+  {
+    description:
+      "Create a new Google Spreadsheet with a title, optional first tab name, and optional initial rows.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      title: z.string().trim().min(1).max(300),
+      sheetTitle: z.string().trim().min(1).max(100).optional(),
+      rows: z
+        .array(z.array(z.union([z.string(), z.number(), z.boolean()])))
+        .optional(),
+    }),
+  },
+  async ({ authToken, title, sheetTitle = "Sheet1", rows }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_sheets");
+
+      const sheets = google.sheets({ version: "v4", auth: oauthClient });
+
+      const cleanTitle = title.trim();
+      const cleanSheetTitle = (sheetTitle || "Sheet1").trim();
+
+      const createRes = await sheets.spreadsheets.create({
+        requestBody: {
+          properties: { title: cleanTitle },
+          sheets: [
+            {
+              properties: {
+                title: cleanSheetTitle,
+              },
+            },
+          ],
+        },
+        fields:
+          "spreadsheetId,spreadsheetUrl,properties.title,sheets.properties.title",
+      });
+
+      const spreadsheetId = createRes.data.spreadsheetId;
+      const spreadsheetUrl =
+        createRes.data.spreadsheetUrl ||
+        `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+
+      let populatedRows = 0;
+
+      if (Array.isArray(rows) && rows.length > 0) {
+        const escapedSheetTitle = `'${cleanSheetTitle.replace(/'/g, "''")}'`;
+        const updateRes = await sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: `${escapedSheetTitle}!A1`,
+          valueInputOption: "USER_ENTERED",
+          requestBody: {
+            values: rows,
+          },
+        });
+        populatedRows = updateRes.data.updatedRows || rows.length;
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              message: "Google Spreadsheet created successfully.",
+              spreadsheetId,
+              title: cleanTitle,
+              sheetTitle: cleanSheetTitle,
+              populatedRows,
+              url: spreadsheetUrl,
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error("❌ create_spreadsheet error:", error);
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: false,
+              error:
+                error?.response?.data?.error?.message ||
+                error.message ||
+                "Failed to create Google Spreadsheet",
+            }),
+          },
+        ],
+      };
+    }
+  }
+);
+
+//append_sheet_row
+server.registerTool(
+  "append_sheet_row",
+  {
+    description:
+      "Append a new row of values to a Google Spreadsheet using its spreadsheet ID or URL.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      spreadsheetId: z.string().trim().min(1),
+      range: z.string().trim().default("Sheet1!A1"),
+      values: z.array(z.string()),
+    }),
+  },
+  async ({ authToken, spreadsheetId, range, values }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_sheets");
+
+      const cleanId =
+        spreadsheetId.match(/\/d\/([a-zA-Z0-9-_]+)/)?.[1] ||
+        spreadsheetId.trim();
+
+      const sheets = google.sheets({ version: "v4", auth: oauthClient });
+      const res = await sheets.spreadsheets.values.append({
+        spreadsheetId: cleanId,
+        range,
+        valueInputOption: "USER_ENTERED",
+        requestBody: { values: [values] },
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              message: "Row appended to Google Sheet.",
+              updatedRange: res.data.updates?.updatedRange || null,
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `append sheet row failed: ${error.message}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+//read_sheet
+server.registerTool(
+  "read_sheet",
+  {
+    description:
+      "Read rows from a Google Spreadsheet using its spreadsheet ID or URL and A1 range.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      spreadsheetId: z.string().trim().min(1),
+      range: z.string().trim().default("Sheet1!A1:Z50"),
+    }),
+  },
+  async ({ authToken, spreadsheetId, range }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_sheets");
+
+      const cleanId =
+        spreadsheetId.match(/\/d\/([a-zA-Z0-9-_]+)/)?.[1] ||
+        spreadsheetId.trim();
+
+      const sheets = google.sheets({ version: "v4", auth: oauthClient });
+      const res = await sheets.spreadsheets.values.get({
+        spreadsheetId: cleanId,
+        range,
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              range,
+              rows: res.data.values || [],
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `read sheet failed: ${error.message}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// ==================== Google Drive ====================
+
+//search_google_drive_files
+server.registerTool(
+  "search_drive_files",
+  {
+    description:
+      "Search and list files or folders in the authenticated user's Google Drive.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      query: z.string().trim().optional(),
+      pageSize: z.number().int().min(1).max(30).default(10),
+    }),
+  },
+  async ({ authToken, query, pageSize }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_drive");
+
+      const drive = google.drive({ version: "v3", auth: oauthClient });
+      const q = query
+        ? `name contains '${query.replace(/'/g, "\\'")}' and trashed = false`
+        : "trashed = false";
+
+      const res = await drive.files.list({
+        q,
+        pageSize,
+        fields: "files(id, name, mimeType, webViewLink, modifiedTime)",
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              count: (res.data.files || []).length,
+              files: res.data.files || [],
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `search drive files failed: ${error.message}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// ==================== Google Tasks ====================
+
+//create_tasks
+server.registerTool(
+  "create_task",
+  {
+    description:
+      "Create a new task in the authenticated user's primary Google Tasks list.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      title: z.string().trim().min(1).max(300),
+      notes: z.string().trim().max(2000).optional(),
+      due: z.string().datetime({ offset: true }).optional(),
+    }),
+  },
+  async ({ authToken, title, notes, due }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_tasks");
+
+      const tasks = google.tasks({ version: "v1", auth: oauthClient });
+      const res = await tasks.tasks.insert({
+        tasklist: "@default",
+        requestBody: {
+          title,
+          ...(notes ? { notes } : {}),
+          ...(due ? { due: new Date(due).toISOString() } : {}),
+        },
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              message: "Task created successfully.",
+              task: {
+                id: res.data.id,
+                title: res.data.title,
+                notes: res.data.notes || "",
+                due: res.data.due || null,
+                status: res.data.status,
+              },
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `create task failed: ${error.message}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+//list_tasks
+server.registerTool(
+  "list_tasks",
+  {
+    description:
+      "List tasks from the authenticated user's primary Google Tasks list.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      showCompleted: z.boolean().default(false),
+      maxResults: z.number().int().min(1).max(50).default(20),
+    }),
+  },
+  async ({ authToken, showCompleted, maxResults }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      const oauthClient = await getGoogleOauthClient(userId, "google_tasks");
+
+      const tasks = google.tasks({ version: "v1", auth: oauthClient });
+      const res = await tasks.tasks.list({
+        tasklist: "@default",
+        showCompleted,
+        maxResults,
+      });
+
+      const items = (res.data.items || []).map((t) => ({
+        id: t.id,
+        title: t.title,
+        notes: t.notes || "",
+        due: t.due || null,
+        status: t.status,
+      }));
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              count: items.length,
+              tasks: items,
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `list tasks failed: ${error.message}`,
           },
         ],
       };

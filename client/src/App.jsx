@@ -10,6 +10,10 @@ import Pricing from './pages/Pricing';
 import { AuthLayout } from './components/layout/Layout';
 import Marketplace from './pages/MarketPlace';
 import ListingDetailPage from './components/marketplace/ListingDetailsPage';
+import AutomateHome from './pages/automate/Home';
+import Agents from './pages/automate/Agents';
+import CreateAgent from './pages/automate/CreateAgent';
+import Integration from './pages/automate/Integration';
 
 const App = () => {
   return (
@@ -29,6 +33,11 @@ const App = () => {
         <Route path='/preview/:id' element={<PreviewPage />} />
         <Route path='/pricing' element={<Pricing/>} />
         <Route path="/marketplace/:id" element={<ListingDetailPage />} />
+        {/* Automate AI Routes */}
+        <Route path='/automate' element={<AutomateHome />} />
+        <Route path='/automate/agents' element={<Agents />} />
+        <Route path='/automate/agents/new' element={<CreateAgent />} />
+        <Route path='/automate/integrations' element={<Integration />} />
       </Route>
 
 

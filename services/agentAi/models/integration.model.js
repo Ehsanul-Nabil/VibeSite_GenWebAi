@@ -15,7 +15,15 @@ const integrationSchema = new mongoose.Schema(
     services: [
       {
         type: String,
-        enum: ["gmail", "google_calender", "instagram"],
+        enum: [
+          "gmail",
+          "google_calender",
+          "google_docs",
+          "google_sheets",
+          "google_drive",
+          "google_tasks",
+          "instagram",
+        ],
       },
     ],
     providerAccountId: {
