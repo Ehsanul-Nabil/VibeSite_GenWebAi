@@ -71,7 +71,7 @@ app.use(
   createProxyMiddleware({
     target: process.env.AGENT_SERVICE_URL || "http://localhost:8000",
     changeOrigin: true,
-    pathFilter: ["/api/agent", "/api/chat", "/api/integrations"],
+    pathFilter: ["/api/agent", "/api/chat", "/api/integrations", "/api/rag"],
   })
 );
 

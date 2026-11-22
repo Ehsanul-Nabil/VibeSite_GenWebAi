@@ -28,6 +28,7 @@ app.use("/api/chat", chatRouter);
 app.use("/api/integrations", integrationRouter);
 app.use("/api/rag", ragRoutes);
 
+
 app.listen(port, async () => {
   await connectDb();
   await connectRabbitMQ();

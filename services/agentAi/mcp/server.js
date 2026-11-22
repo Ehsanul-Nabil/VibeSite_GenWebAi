@@ -11,7 +11,6 @@ const dirName = path.dirname(_fileName);
 dotenv.config({
   path: path.resolve(dirName, "../.env"),
 });
-
 import { z } from "zod";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { TavilySearch } from "@langchain/tavily";
@@ -20,6 +19,8 @@ import { google } from "googleapis";
 import connectDb from "../config/db.js";
 import Integration from "../models/integration.model.js";
 import { decrypt } from "../config/encrypt-decrypt.js";
+import { searchKnowledgeBase } from "../utils/rag.tool.js";
+
 google.options({
   retry: true,
   retryConfig: {
@@ -207,7 +208,7 @@ server.registerTool(
   }
 );
 
-
+//Create Calendar Events
 server.registerTool(
   "create_calender_event",
   {
@@ -402,7 +403,7 @@ server.registerTool(
   }
 );
 
-
+//List Calendar Event
 server.registerTool(
   "list_calender_events",
   {
@@ -483,7 +484,7 @@ server.registerTool(
   }
 );
 
-
+//Publish Instagram Tools
 server.registerTool(
   "publish_instagram_post",
   {
@@ -621,6 +622,98 @@ Requirements:
           {
             type: "text",
             text: `instagram publishing failed ${error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+// //Search_knowledge_base -> RAG
+// server.registerTool(
+//   "search_knowledge_base",
+//   {
+//     description:
+//       "Search the user's uploaded PDF, TXT, MD, or CSV documents in their private knowledge base for specific facts, policies, data, or instructions.",
+//     inputSchema: z.object({
+//       authToken: z.string().min(1),
+//       query: z.string().trim().min(1),
+//       agentId: z.string().optional(),
+//     }),
+//   },
+//   async ({ authToken, query, agentId }) => {
+//     try {
+//       const userId = verifyAuthToken(authToken);
+//       await connectDb();
+//       const context = await searchKnowledgeBase({
+//         query,
+//         userId,
+//         agentId: agentId || "global",
+//       });
+
+//       return {
+//         content: [
+//           {
+//             type: "text",
+//             text: context,
+//           },
+//         ],
+//       };
+//     } catch (error) {
+//       console.error(error);
+//       return {
+//         content: [
+//           {
+//             type: "text",
+//             text: `knowledge base search failed: ${error.message}`,
+//           },
+//         ],
+//       };
+//     }
+//   }
+// );
+
+//Search_knowledge_base -> RAG
+server.registerTool(
+  "search_knowledge_base",
+  {
+    description:
+      "Search the user's uploaded PDF, TXT, MD, or CSV documents in their private knowledge base for specific facts, policies, data, or instructions.",
+    inputSchema: z.object({
+      authToken: z.string().min(1),
+      query: z.string().trim().min(1),
+      agentId: z.string().optional(),
+    }),
+  },
+  async ({ authToken, query, agentId }) => {
+    try {
+      const userId = verifyAuthToken(authToken);
+      await connectDb();
+      console.error("🔍 MCP RAG CALL:", { userId, query, agentId: agentId || "global" });
+
+      const context = await searchKnowledgeBase({
+        query,
+        userId,
+        agentId: agentId || "global",
+      });
+
+      console.error("📄 MCP RAG RESULT PREVIEW:", context.slice(0, 300));
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: context,
+          },
+        ],
+      };
+    } catch (error) {
+      console.error("❌ MCP RAG ERROR:", error);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `knowledge base search failed: ${error.message}`,
           },
         ],
       };

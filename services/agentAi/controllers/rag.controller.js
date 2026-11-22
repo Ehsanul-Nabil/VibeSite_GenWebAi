@@ -1,11 +1,9 @@
 import crypto from "crypto";
-import { createRequire } from "module";
+import mongoose from "mongoose";
+import { PDFParse } from "pdf-parse";
 import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
 import KnowledgeChunk from "../models/knowledgeChunk.model.js";
 import { embedTexts } from "../config/embeddings.js";
-
-const require = createRequire(import.meta.url);
-const pdfParse = require("pdf-parse");
 
 // 1. Upload, Chunk, Embed & Save Document
 export const uploadKnowledgeDocument = async (req, res) => {
@@ -19,8 +17,13 @@ export const uploadKnowledgeDocument = async (req, res) => {
     }
 
     let rawText = "";
-    if (file.mimetype === "application/pdf") {
-      const parsed = await pdfParse(file.buffer);
+    if (
+      file.mimetype === "application/pdf" ||
+      file.originalname.toLowerCase().endsWith(".pdf")
+    ) {
+      const parser = new PDFParse({ data: file.buffer });
+      const parsed = await parser.getText();
+      await parser.destroy();
       rawText = parsed.text;
     } else {
       rawText = file.buffer.toString("utf-8");
@@ -71,9 +74,8 @@ export const uploadKnowledgeDocument = async (req, res) => {
 // 2. Get User's Saved Documents (persists across page refreshes)
 export const getUserDocuments = async (req, res) => {
   try {
-    const userId = req.user._id;
-    const agentId = req.query.agentId ? String(req.query.agentId) : "global";
-
+const userId = new mongoose.Types.ObjectId(String(req.user._id));    
+const agentId = req.query.agentId ? String(req.query.agentId) : "global";
     const documents = await KnowledgeChunk.aggregate([
       { $match: { userId, agentId } },
       {
@@ -97,7 +99,8 @@ export const getUserDocuments = async (req, res) => {
 // 3. Delete a Document & All Its Chunks
 export const deleteKnowledgeDocument = async (req, res) => {
   try {
-    const userId = req.user._id;
+    // const userId = req.user._id;
+    const userId = new mongoose.Types.ObjectId(String(req.user._id));
     const { docId } = req.params;
 
     await KnowledgeChunk.deleteMany({ userId, docId });

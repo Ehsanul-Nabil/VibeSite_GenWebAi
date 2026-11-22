@@ -1,35 +1,14 @@
 // import React, { useEffect, useRef, useState } from "react";
-// import { Link } from "react-router-dom";
-// import {
-//   ArrowUpIcon,
-//   Bot,
-//   Calendar,
-//   Check,
-//   CheckSquare,
-//   ChevronDown,
-//   Clock,
-//   Coins,
-//   FileText,
-//   ImagePlus,
-//   LayoutDashboard,
-//   LogOut,
-//   Mail,
-//   Plus,
-//   Settings2,
-//   Table,
-//   Workflow,
-//   X,
-// } from "lucide-react";
-// import { FaInstagram } from "react-icons/fa";
+// import { Workflow } from "lucide-react";
 
 // import { useAppContext } from "../../context/AppContext";
 // import { useAgent } from "../../context/AgentContext";
 
-// const darkPanel =
-//   "border border-white/[0.08] bg-[#16161c]/90 backdrop-blur-xl shadow-2xl";
-// const whiteBtn =
-//   "rounded-xl bg-white text-zinc-950 font-medium hover:bg-zinc-200 transition";
-// const menuSeparator = "my-1 h-px bg-white/[0.08]";
+// import AutomateHeader from "../../components/automateAi/home/AutomateHeader";
+// import EmptyState from "../../components/automateAi/home/EmptyState";
+// import MessageBubble from "../../components/automateAi/home/MessageBubble";
+// import ApprovalCard from "../../components/automateAi/home/ApprovalCard";
+// import PromptComposer from "../../components/automateAi/home/PromptComposer";
 
 // function Home() {
 //   const [logoutLoading, setLogoutLoading] = useState(false);
@@ -40,16 +19,12 @@
 //   const [imagePreview, setImagePreview] = useState("");
 //   const [uploadedImage, setUploadedImage] = useState(null);
 //   const [imageUploading, setImageUploading] = useState(false);
+//   const [knowledgeDocs, setKnowledgeDocs] = useState([]);
 
 //   const [pendingApproval, setPendingApproval] = useState(null);
 //   const [approvalLoading, setApprovalLoading] = useState(false);
 
-//   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
-//   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
-
-//   const fileInputRef = useRef(null);
-//   const agentMenuRef = useRef(null);
-//   const profileMenuRef = useRef(null);
+//   const messagesEndRef = useRef(null);
 
 //   const { user, logout } = useAppContext();
 //   const {
@@ -60,6 +35,7 @@
 //     sendChat,
 //     sendAgentChat,
 //     resumeAgent,
+//     fetchKnowledgeDocs,
 //   } = useAgent();
 
 //   useEffect(() => {
@@ -67,20 +43,18 @@
 //   }, [fetchAgents]);
 
 //   useEffect(() => {
-//     const handleClickOutside = (e) => {
-//       if (agentMenuRef.current && !agentMenuRef.current.contains(e.target)) {
-//         setAgentMenuOpen(false);
-//       }
-//       if (
-//         profileMenuRef.current &&
-//         !profileMenuRef.current.contains(e.target)
-//       ) {
-//         setProfileMenuOpen(false);
-//       }
+//     let active = true;
+//     fetchKnowledgeDocs(selectedAgent || "global").then((docs) => {
+//       if (active) setKnowledgeDocs(docs);
+//     });
+//     return () => {
+//       active = false;
 //     };
-//     document.addEventListener("mousedown", handleClickOutside);
-//     return () => document.removeEventListener("mousedown", handleClickOutside);
-//   }, []);
+//   }, [selectedAgent, fetchKnowledgeDocs]);
+
+//   useEffect(() => {
+//     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+//   }, [messages, pendingApproval, aiLoading]);
 
 //   const handleLogout = async () => {
 //     try {
@@ -100,9 +74,6 @@
 //     setSelectedImage(null);
 //     setImagePreview("");
 //     setUploadedImage(null);
-//     if (fileInputRef.current) {
-//       fileInputRef.current.value = "";
-//     }
 //   };
 
 //   const handleImageChange = (e) => {
@@ -144,49 +115,6 @@
 //       return null;
 //     }
 //   };
-
-//   // const createPendingApproval = (res) => {
-//   //   if (!res?.interrupted) return false;
-
-//   //   const interruptItem =
-//   //     res?.interrupts?.[0]?.value || res?.interrupts?.[0] || res;
-
-//   //   if (interruptItem?.approvalType === "email" || interruptItem?.email) {
-//   //     setPendingApproval({
-//   //       type: "email",
-//   //       email: interruptItem.email || interruptItem.payload || {},
-//   //     });
-//   //     return true;
-//   //   }
-
-//   //   if (
-//   //     interruptItem?.approvalType === "calender" ||
-//   //     interruptItem?.approvalType === "calendar" ||
-//   //     interruptItem?.event
-//   //   ) {
-//   //     setPendingApproval({
-//   //       type: "calender",
-//   //       event: interruptItem.event || interruptItem.payload || {},
-//   //     });
-//   //     return true;
-//   //   }
-
-//   //   if (
-//   //     interruptItem?.approvalType === "instagram" ||
-//   //     interruptItem?.caption !== undefined ||
-//   //     interruptItem?.imageUrl
-//   //   ) {
-//   //     setPendingApproval({
-//   //       type: "instagram",
-//   //       imageUrl:
-//   //         interruptItem.imageUrl || interruptItem.payload?.imageUrl || "",
-//   //       caption: interruptItem.caption || interruptItem.payload?.caption || "",
-//   //     });
-//   //     return true;
-//   //   }
-
-//   //   return false;
-//   // };
 
 //   const createPendingApproval = (res) => {
 //     if (!res?.interrupted) return false;
@@ -258,12 +186,15 @@
 //     return false;
 //   };
 
-//   const handleSubmit = async (e) => {
-//     e.preventDefault();
+//   const handleSubmit = async (e, overridePrompt = null) => {
+//     if (e) e.preventDefault();
+//     const activeText = overridePrompt !== null ? overridePrompt : message;
+
 //     if (
-//       (!message.trim() && !selectedImage) ||
+//       (!activeText.trim() && !selectedImage) ||
 //       pendingApproval ||
-//       approvalLoading
+//       approvalLoading ||
+//       aiLoading
 //     ) {
 //       return;
 //     }
@@ -278,7 +209,7 @@
 //         setImageUploading(false);
 //       }
 
-//       let finalMessage = message;
+//       let finalMessage = activeText;
 //       if (image?.secure_url) {
 //         finalMessage += `\n\nImage URL: ${image.secure_url}`;
 //         finalMessage += `\nImage public ID: ${image.public_id || ""}`;
@@ -288,7 +219,7 @@
 //         ...prev,
 //         {
 //           role: "user",
-//           content: finalMessage,
+//           content: activeText,
 //           image_url: image?.secure_url,
 //         },
 //       ]);
@@ -296,7 +227,7 @@
 //       setMessage("");
 
 //       if (!selectedAgent) {
-//         const res = await sendChat(message);
+//         const res = await sendChat(activeText);
 //         setMessages((prev) => [
 //           ...prev,
 //           {
@@ -341,204 +272,6 @@
 //       setImageUploading(false);
 //       setAiLoading(false);
 //     }
-//   };
-
-//   const renderApprovalDetails = () => {
-//     if (!pendingApproval) return null;
-
-//     if (pendingApproval?.type === "email") {
-//       return (
-//         <div className="space-y-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">To</p>
-//             <p className="break-all text-sm">
-//               {pendingApproval?.email?.to || "Not provided"}
-//             </p>
-//           </div>
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Subject</p>
-//             <p className="text-sm">
-//               {pendingApproval?.email?.subject || "Not provided"}
-//             </p>
-//           </div>
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Body</p>
-//             <p className="whitespace-pre-wrap break-words text-sm text-zinc-300">
-//               {pendingApproval?.email?.body || "Not provided"}
-//             </p>
-//           </div>
-//         </div>
-//       );
-//     }
-
-//     if (pendingApproval?.type === "calender") {
-//       return (
-//         <div className="space-y-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Title</p>
-//             <p className="break-all text-sm">
-//               {pendingApproval?.event?.summary || "Not provided"}
-//             </p>
-//           </div>
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Description</p>
-//             <p className="text-sm">
-//               {pendingApproval?.event?.description || "Not provided"}
-//             </p>
-//           </div>
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Start</p>
-//             <p className="flex items-center gap-2 text-sm">
-//               <Calendar size={15} />
-//               {pendingApproval?.event?.startDateTime
-//                 ? new Date(pendingApproval.event.startDateTime).toLocaleString(
-//                     "en-IN",
-//                     {
-//                       dateStyle: "medium",
-//                       timeStyle: "short",
-//                       timeZone: pendingApproval.event.timeZone,
-//                     }
-//                   )
-//                 : "Not provided"}
-//             </p>
-//           </div>
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">End</p>
-//             <p className="flex items-center gap-2 text-sm">
-//               <Clock size={15} />
-//               {pendingApproval?.event?.endDateTime
-//                 ? new Date(pendingApproval.event.endDateTime).toLocaleString(
-//                     "en-IN",
-//                     {
-//                       dateStyle: "medium",
-//                       timeStyle: "short",
-//                       timeZone: pendingApproval.event.timeZone,
-//                     }
-//                   )
-//                 : "Not provided"}
-//             </p>
-//             <p className="text-xs text-zinc-500">
-//               Timezone: {pendingApproval?.event?.timeZone}
-//             </p>
-//           </div>
-//         </div>
-//       );
-//     }
-
-//     if (pendingApproval?.type === "google_doc") {
-//       return (
-//         <div className="space-y-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Document Title</p>
-//             <p className="break-words text-sm font-medium text-white">
-//               {pendingApproval?.doc?.title || "Untitled Document"}
-//             </p>
-//           </div>
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Content Preview</p>
-//             <p className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-sm text-zinc-300">
-//               {pendingApproval?.doc?.content || "No content provided"}
-//             </p>
-//           </div>
-//         </div>
-//       );
-//     }
-
-//     if (pendingApproval?.type === "spreadsheet") {
-//       const rows = pendingApproval?.spreadsheet?.rows || [];
-//       return (
-//         <div className="space-y-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
-//           <div className="flex flex-wrap gap-6">
-//             <div>
-//               <p className="mb-1 text-xs text-zinc-500">Spreadsheet Title</p>
-//               <p className="text-sm font-medium text-white">
-//                 {pendingApproval?.spreadsheet?.title || "Untitled Spreadsheet"}
-//               </p>
-//             </div>
-//             <div>
-//               <p className="mb-1 text-xs text-zinc-500">First Tab</p>
-//               <p className="text-sm text-zinc-300">
-//                 {pendingApproval?.spreadsheet?.sheetTitle || "Sheet1"}
-//               </p>
-//             </div>
-//           </div>
-
-//           {rows.length > 0 && (
-//             <div>
-//               <p className="mb-1.5 text-xs text-zinc-500">
-//                 Initial Rows ({rows.length})
-//               </p>
-//               <div className="max-h-40 overflow-auto rounded-lg border border-white/[0.06] bg-black/30 p-2 text-xs text-zinc-300">
-//                 {rows.map((row, idx) => (
-//                   <div
-//                     key={idx}
-//                     className={`truncate py-1 ${
-//                       idx === 0
-//                         ? "border-b border-white/[0.08] font-medium text-white"
-//                         : ""
-//                     }`}
-//                   >
-//                     {Array.isArray(row) ? row.join("  |  ") : String(row)}
-//                   </div>
-//                 ))}
-//               </div>
-//             </div>
-//           )}
-//         </div>
-//       );
-//     }
-
-//     if (pendingApproval?.type === "task") {
-//       return (
-//         <div className="space-y-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
-//           <div>
-//             <p className="mb-1 text-xs text-zinc-500">Task Title</p>
-//             <p className="break-words text-sm font-medium text-white">
-//               {pendingApproval?.task?.title || "Untitled Task"}
-//             </p>
-//           </div>
-//           {pendingApproval?.task?.notes && (
-//             <div>
-//               <p className="mb-1 text-xs text-zinc-500">Notes</p>
-//               <p className="whitespace-pre-wrap break-words text-sm text-zinc-300">
-//                 {pendingApproval.task.notes}
-//               </p>
-//             </div>
-//           )}
-//           {pendingApproval?.task?.due && (
-//             <div>
-//               <p className="mb-1 text-xs text-zinc-500">Due Date</p>
-//               <p className="flex items-center gap-2 text-sm text-zinc-200">
-//                 <Clock size={15} />
-//                 {new Date(pendingApproval.task.due).toLocaleString("en-IN", {
-//                   dateStyle: "medium",
-//                   timeStyle: "short",
-//                 })}
-//               </p>
-//             </div>
-//           )}
-//         </div>
-//       );
-//     }
-
-//     return (
-//       <div className="space-y-3 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
-//         {pendingApproval.imageUrl && (
-//           <img
-//             src={pendingApproval.imageUrl}
-//             alt="Instagram post preview"
-//             className="max-h-72 w-full rounded-lg object-contain"
-//           />
-//         )}
-
-//         <div>
-//           <p className="mb-1 text-xs text-zinc-500">Caption</p>
-//           <p className="whitespace-pre-wrap break-words text-sm text-zinc-200">
-//             {pendingApproval.caption || "No caption provided"}
-//           </p>
-//         </div>
-//       </div>
-//     );
 //   };
 
 //   const handleApproval = async (approved) => {
@@ -594,499 +327,81 @@
 //   const selectedAgentObj = agents?.find((a) => a._id === selectedAgent);
 
 //   return (
-//     <div className="relative flex h-dvh flex-col overflow-hidden bg-[radial-gradient(ellipse_80%_60%_at_50%_0%,#2b2f3a_0%,#191b21_55%,#121317_100%)] text-white">
+//     <div className="relative flex h-dvh flex-col overflow-hidden bg-[#040404] text-white">
+//       {/* VibeSite Studio Ambient Glow */}
 //       <div
 //         aria-hidden
-//         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_40%,rgba(0,0,0,0.35)_100%)]"
+//         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_75%_45%_at_50%_-10%,rgba(99,102,241,0.16),transparent_70%)]"
+//       />
+//       <div
+//         aria-hidden
+//         className="pointer-events-none absolute -top-24 left-1/2 h-64 w-[38rem] -translate-x-1/2 rounded-full bg-cyan-500/[0.06] blur-3xl"
 //       />
 
 //       <div className="relative z-10 flex min-h-0 flex-1 flex-col">
-//         {/* Header */}
-//         <header className="z-30 flex h-16 shrink-0 items-center justify-between px-4 sm:px-6">
-//           <Link to="/automate" className="flex items-center gap-2.5">
-//             <span className="grid size-8 place-items-center rounded-lg bg-white text-zinc-900">
-//               <Workflow size={17} />
-//             </span>
-//             <span className="text-sm font-semibold tracking-tight">
-//               Automate AI
-//             </span>
-//           </Link>
+//         <AutomateHeader
+//           user={user}
+//           agents={agents}
+//           selectedAgent={selectedAgent}
+//           setSelectedAgent={setSelectedAgent}
+//           selectedAgentObj={selectedAgentObj}
+//           logoutLoading={logoutLoading}
+//           onLogout={handleLogout}
+//         />
 
-//           <div className="flex items-center gap-2">
-//             {/* Agent & Navigation Selector */}
-//             <div className="relative" ref={agentMenuRef}>
-//               <button
-//                 type="button"
-//                 onClick={() => setAgentMenuOpen((prev) => !prev)}
-//                 className="inline-flex h-9 items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 text-xs text-zinc-200 transition hover:bg-white/[0.08] hover:text-white"
-//               >
-//                 <span>
-//                   {selectedAgentObj ? selectedAgentObj.name : "Default Chat"}
-//                 </span>
-//                 <ChevronDown size={14} className="text-zinc-400" />
-//               </button>
-
-//               {agentMenuOpen && (
-//                 <div className="absolute right-0 mt-2 w-56 rounded-xl border border-white/10 bg-[#18181f] p-1 text-xs text-zinc-200 shadow-2xl">
-//                   <div className="flex items-center gap-2.5 px-3 py-2.5 text-zinc-300">
-//                     <Coins size={15} className="text-yellow-400" />
-//                     <span>{user?.credits ?? 0} Credits</span>
-//                   </div>
-//                   <div className={menuSeparator} />
-
-//                   <button
-//                     type="button"
-//                     onClick={() => {
-//                       setSelectedAgent("");
-//                       setAgentMenuOpen(false);
-//                     }}
-//                     className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition hover:bg-white/10 ${
-//                       !selectedAgent ? "bg-white/[0.06] text-white" : ""
-//                     }`}
-//                   >
-//                     <span>Default Chat</span>
-//                     {!selectedAgent && <Check size={13} />}
-//                   </button>
-
-//                   {agents?.map((agent) => (
-//                     <button
-//                       type="button"
-//                       key={agent._id}
-//                       onClick={() => {
-//                         setSelectedAgent(agent._id);
-//                         setAgentMenuOpen(false);
-//                       }}
-//                       className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition hover:bg-white/10 ${
-//                         selectedAgent === agent._id
-//                           ? "bg-white/[0.06] text-white"
-//                           : ""
-//                       }`}
-//                     >
-//                       <span className="truncate">{agent.name}</span>
-//                       {selectedAgent === agent._id && <Check size={13} />}
-//                     </button>
-//                   ))}
-
-//                   <div className={menuSeparator} />
-//                   <Link
-//                     to="/automate/agents"
-//                     onClick={() => setAgentMenuOpen(false)}
-//                     className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 transition hover:bg-white/10"
-//                   >
-//                     <Bot size={15} />
-//                     <span>My Agents</span>
-//                   </Link>
-
-//                   <Link
-//                     to="/automate/agents/new"
-//                     onClick={() => setAgentMenuOpen(false)}
-//                     className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 transition hover:bg-white/10"
-//                   >
-//                     <Plus size={15} />
-//                     <span>Create New Agent</span>
-//                   </Link>
-
-//                   <Link
-//                     to="/automate/integrations"
-//                     onClick={() => setAgentMenuOpen(false)}
-//                     className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 transition hover:bg-white/10"
-//                   >
-//                     <Settings2 size={15} />
-//                     <span>Integration</span>
-//                   </Link>
-
-//                   <div className={menuSeparator} />
-//                   <Link
-//                     to="/pricing"
-//                     onClick={() => setAgentMenuOpen(false)}
-//                     className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 transition hover:bg-white/10"
-//                   >
-//                     <Coins size={15} />
-//                     <span>Pricing</span>
-//                   </Link>
-
-//                   <Link
-//                     to="/dashboard"
-//                     onClick={() => setAgentMenuOpen(false)}
-//                     className="flex items-center gap-2.5 rounded-lg px-3 py-2.5 transition hover:bg-white/10"
-//                   >
-//                     <LayoutDashboard size={15} />
-//                     <span>VibeSite Studio</span>
-//                   </Link>
-//                 </div>
-//               )}
-//             </div>
-
-//             {/* Profile Menu */}
-//             <div className="relative" ref={profileMenuRef}>
-//               <button
-//                 type="button"
-//                 onClick={() => setProfileMenuOpen((prev) => !prev)}
-//                 aria-label="Open profile menu"
-//                 className="flex size-9 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-white/[0.05] transition hover:border-white/25"
-//               >
-//                 {user?.profilePicture ? (
-//                   <img
-//                     src={user.profilePicture}
-//                     alt={user?.name || "Profile"}
-//                     className="size-full object-cover"
-//                   />
-//                 ) : (
-//                   <span className="text-xs font-medium">
-//                     {user?.name?.[0]?.toUpperCase() || "U"}
-//                   </span>
-//                 )}
-//               </button>
-
-//               {profileMenuOpen && (
-//                 <div className="absolute right-0 mt-2 w-52 rounded-xl border border-white/10 bg-[#18181f] p-1 text-zinc-200 shadow-2xl">
-//                   <div className="px-3 py-2">
-//                     <p className="truncate text-sm font-medium text-white">
-//                       {user?.name}
-//                     </p>
-//                     <p className="truncate text-xs text-zinc-400">
-//                       {user?.email}
-//                     </p>
-//                   </div>
-//                   <div className={menuSeparator} />
-//                   <button
-//                     type="button"
-//                     disabled={logoutLoading}
-//                     onClick={handleLogout}
-//                     className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-xs text-red-400 transition hover:bg-white/10 hover:text-red-300 disabled:opacity-50"
-//                   >
-//                     <LogOut size={15} />
-//                     <span>{logoutLoading ? "Logging out..." : "Logout"}</span>
-//                   </button>
-//                 </div>
-//               )}
-//             </div>
-//           </div>
-//         </header>
-
-//         {/* Main Chat Section */}
-//         <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col px-3 sm:px-5">
-//           <div className="flex-1 space-y-5 overflow-y-auto py-4">
+//         <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col px-3 sm:px-6">
+//           <div className="flex-1 space-y-6 overflow-y-auto py-6">
 //             {messages.length === 0 && !pendingApproval && !aiLoading ? (
-//               <div className="flex h-full flex-col items-center justify-center text-center">
-//                 <div className="mb-3 grid size-12 place-items-center rounded-2xl border border-white/10 bg-white/[0.05]">
-//                   <Workflow size={22} />
-//                 </div>
-//                 <h1 className="text-xl font-semibold tracking-tight">
-//                   How can Automate AI help today?
-//                 </h1>
-//                 <p className="mt-1 max-w-md text-sm text-zinc-400">
-//                   Send emails, schedule calendar events, or publish Instagram
-//                   posts with built-in approval controls.
-//                 </p>
-//               </div>
+//               <EmptyState
+//                 selectedAgentObj={selectedAgentObj}
+//                 onSelectPrompt={(prompt) => handleSubmit(null, prompt)}
+//               />
 //             ) : (
 //               messages.map((msg, index) => (
-//                 <div
-//                   key={index}
-//                   className={`flex ${
-//                     msg.role === "user" ? "justify-end" : "justify-start"
-//                   }`}
-//                 >
-//                   {msg.role === "assistant" && (
-//                     <div className="mr-3 mt-1 grid size-8 shrink-0 place-items-center rounded-lg bg-white text-zinc-900">
-//                       <Workflow size={15} />
-//                     </div>
-//                   )}
-
-//                   <div
-//                     className={`max-w-[90%] break-words px-4 py-3 text-sm leading-7 sm:max-w-[80%] ${
-//                       msg.role === "user"
-//                         ? `rounded-2xl rounded-br-md text-white ${darkPanel}`
-//                         : "text-zinc-200"
-//                     }`}
-//                   >
-//                     {msg?.image_url && (
-//                       <img
-//                         src={msg?.image_url}
-//                         alt="Attached image"
-//                         className="mb-3 max-h-64 rounded-lg object-contain"
-//                       />
-//                     )}
-//                     <p className="whitespace-pre-wrap">{msg.content}</p>
-//                   </div>
-//                 </div>
+//                 <MessageBubble key={index} msg={msg} />
 //               ))
 //             )}
 
+//             <ApprovalCard
+//               pendingApproval={pendingApproval}
+//               approvalLoading={approvalLoading}
+//               onApprove={handleApproval}
+//             />
 
-
-//             {/* Human-in-the-Loop Approval Card */}
-//             {/* {pendingApproval && (
-//               <div className={`rounded-2xl p-4 ${darkPanel}`}>
-//                 <div className="mb-4 flex items-center gap-3">
-//                   <div
-//                     className={`flex size-10 items-center justify-center rounded-xl ${
-//                       pendingApproval.type === "calender"
-//                         ? "bg-violet-400/10"
-//                         : pendingApproval.type === "instagram"
-//                         ? "bg-pink-400/10"
-//                         : "bg-amber-400/10"
-//                     }`}
-//                   >
-//                     {pendingApproval.type === "calender" ? (
-//                       <Calendar className="size-5 text-violet-400" />
-//                     ) : pendingApproval.type === "instagram" ? (
-//                       <FaInstagram className="size-5 text-pink-400" />
-//                     ) : (
-//                       <Mail className="size-5 text-amber-400" />
-//                     )}
-//                   </div>
-
-//                   <div>
-//                     <h3 className="text-sm font-semibold">
-//                       {pendingApproval.type === "calender"
-//                         ? "Calendar Approval Required"
-//                         : pendingApproval.type === "instagram"
-//                         ? "Instagram Publish Approval"
-//                         : "Email Approval Required"}
-//                     </h3>
-//                     <p className="text-xs text-zinc-400">
-//                       {pendingApproval.type === "instagram"
-//                         ? "Review the image and caption before publishing."
-//                         : pendingApproval.type === "calender"
-//                         ? "Review the event before creating it."
-//                         : "Review the email before sending."}
-//                     </p>
-//                   </div>
-//                 </div>
-
-//                 {renderApprovalDetails()}
-
-//                 <div className="mt-4 flex justify-end gap-2">
-//                   <button
-//                     type="button"
-//                     disabled={approvalLoading}
-//                     onClick={() => handleApproval(false)}
-//                     className="inline-flex h-9 items-center rounded-xl border border-red-500/25 bg-transparent px-4 text-xs font-medium text-red-400 transition hover:bg-red-500/10 hover:text-red-300 disabled:opacity-50"
-//                   >
-//                     <X className="mr-2 size-4" />
-//                     {approvalLoading ? "Processing..." : "Reject"}
-//                   </button>
-//                   <button
-//                     type="button"
-//                     disabled={approvalLoading}
-//                     onClick={() => handleApproval(true)}
-//                     className={`inline-flex h-9 items-center px-4 text-xs disabled:opacity-50 ${whiteBtn}`}
-//                   >
-//                     <Check className="mr-2 size-4" />
-//                     {approvalLoading
-//                       ? "Processing..."
-//                       : pendingApproval.type === "calender"
-//                       ? "Approve & Create"
-//                       : pendingApproval.type === "instagram"
-//                       ? "Approve & Publish"
-//                       : "Approve & Send"}
-//                   </button>
-//                 </div>
-//               </div>
-//             )} */}
-
-
-
-//             {/* Human-in-the-Loop Approval Card */}
-//             {pendingApproval && (
-//               <div className={`rounded-2xl p-4 ${darkPanel}`}>
-//                 <div className="mb-4 flex items-center gap-3">
-//                   <div
-//                     className={`flex size-10 items-center justify-center rounded-xl ${
-//                       pendingApproval.type === "calender"
-//                         ? "bg-violet-400/10"
-//                         : pendingApproval.type === "instagram"
-//                         ? "bg-pink-400/10"
-//                         : pendingApproval.type === "google_doc"
-//                         ? "bg-blue-400/10"
-//                         : pendingApproval.type === "spreadsheet"
-//                         ? "bg-emerald-400/10"
-//                         : pendingApproval.type === "task"
-//                         ? "bg-cyan-400/10"
-//                         : "bg-amber-400/10"
-//                     }`}
-//                   >
-//                     {pendingApproval.type === "calender" ? (
-//                       <Calendar className="size-5 text-violet-400" />
-//                     ) : pendingApproval.type === "instagram" ? (
-//                       <FaInstagram className="size-5 text-pink-400" />
-//                     ) : pendingApproval.type === "google_doc" ? (
-//                       <FileText className="size-5 text-blue-400" />
-//                     ) : pendingApproval.type === "spreadsheet" ? (
-//                       <Table className="size-5 text-emerald-400" />
-//                     ) : pendingApproval.type === "task" ? (
-//                       <CheckSquare className="size-5 text-cyan-400" />
-//                     ) : (
-//                       <Mail className="size-5 text-amber-400" />
-//                     )}
-//                   </div>
-
-//                   <div>
-//                     <h3 className="text-sm font-semibold">
-//                       {pendingApproval.type === "calender"
-//                         ? "Calendar Approval Required"
-//                         : pendingApproval.type === "instagram"
-//                         ? "Instagram Publish Approval"
-//                         : pendingApproval.type === "google_doc"
-//                         ? "Google Doc Approval Required"
-//                         : pendingApproval.type === "spreadsheet"
-//                         ? "Google Spreadsheet Approval Required"
-//                         : pendingApproval.type === "task"
-//                         ? "Google Task Approval Required"
-//                         : "Email Approval Required"}
-//                     </h3>
-//                     <p className="text-xs text-zinc-400">
-//                       {pendingApproval.type === "instagram"
-//                         ? "Review the image and caption before publishing."
-//                         : pendingApproval.type === "calender"
-//                         ? "Review the event before creating it."
-//                         : pendingApproval.type === "google_doc"
-//                         ? "Review the document title and content before creating it."
-//                         : pendingApproval.type === "spreadsheet"
-//                         ? "Review the spreadsheet title and initial rows before creating it."
-//                         : pendingApproval.type === "task"
-//                         ? "Review the task details before adding it to Google Tasks."
-//                         : "Review the email before sending."}
-//                     </p>
-//                   </div>
-//                 </div>
-
-//                 {renderApprovalDetails()}
-
-//                 <div className="mt-4 flex justify-end gap-2">
-//                   <button
-//                     type="button"
-//                     disabled={approvalLoading}
-//                     onClick={() => handleApproval(false)}
-//                     className="inline-flex h-9 items-center rounded-xl border border-red-500/25 bg-transparent px-4 text-xs font-medium text-red-400 transition hover:bg-red-500/10 hover:text-red-300 disabled:opacity-50"
-//                   >
-//                     <X className="mr-2 size-4" />
-//                     {approvalLoading ? "Processing..." : "Reject"}
-//                   </button>
-//                   <button
-//                     type="button"
-//                     disabled={approvalLoading}
-//                     onClick={() => handleApproval(true)}
-//                     className={`inline-flex h-9 items-center px-4 text-xs disabled:opacity-50 ${whiteBtn}`}
-//                   >
-//                     <Check className="mr-2 size-4" />
-//                     {approvalLoading
-//                       ? "Processing..."
-//                       : pendingApproval.type === "calender" ||
-//                         pendingApproval.type === "google_doc" ||
-//                         pendingApproval.type === "spreadsheet" ||
-//                         pendingApproval.type === "task"
-//                       ? "Approve & Create"
-//                       : pendingApproval.type === "instagram"
-//                       ? "Approve & Publish"
-//                       : "Approve & Send"}
-//                   </button>
-//                 </div>
-//               </div>
-//             )}
-
-//             {/* AI / Upload Loading State */}
 //             {aiLoading && (
 //               <div className="flex items-center gap-3">
-//                 <div className="grid size-8 place-items-center rounded-lg bg-white text-zinc-900">
-//                   <Workflow size={15} className="animate-pulse" />
+//                 <div className="grid size-8 place-items-center rounded-xl border border-indigo-500/30 bg-indigo-500/15 text-indigo-400">
+//                   <Workflow size={15} className="animate-spin" />
 //                 </div>
-//                 <div className="text-sm text-zinc-400">
+//                 <div className="text-sm text-white/60">
 //                   {imageUploading
 //                     ? "Uploading image to Cloudinary..."
 //                     : "Automate AI is thinking..."}
 //                 </div>
 //               </div>
 //             )}
+
+//             <div ref={messagesEndRef} />
 //           </div>
 
-//           {/* Prompt Composer */}
-//           <div className="z-20 w-full shrink-0 px-3 pb-3 pt-2 sm:px-5 sm:pb-5">
-//             <form
-//               onSubmit={handleSubmit}
-//               className={`mx-auto w-full max-w-2xl rounded-2xl p-3 transition focus-within:border-white/25 ${darkPanel}`}
-//             >
-//               {imagePreview && (
-//                 <div className="relative mb-3 inline-block">
-//                   <img
-//                     src={imagePreview}
-//                     alt="Selected preview"
-//                     className="max-h-28 rounded-xl border border-white/10 object-cover"
-//                   />
-//                   <button
-//                     type="button"
-//                     onClick={clearSelectedImage}
-//                     aria-label="Remove selected image"
-//                     className="absolute -right-2 -top-2 grid size-6 place-items-center rounded-full bg-zinc-900 text-zinc-200 ring-1 ring-white/15 hover:bg-zinc-800"
-//                   >
-//                     <X size={13} />
-//                   </button>
-//                 </div>
-//               )}
-
-//               <textarea
-//                 rows={2}
-//                 value={message}
-//                 onChange={(e) => setMessage(e.target.value)}
-//                 onKeyDown={(e) => {
-//                   if (e.key === "Enter" && !e.shiftKey) {
-//                     e.preventDefault();
-//                     handleSubmit(e);
-//                   }
-//                 }}
-//                 placeholder="Ask Automate AI anything..."
-//                 className="w-full resize-none bg-transparent text-sm text-white placeholder-zinc-500 focus:outline-none"
-//               />
-
-//               <div className="mt-2 flex items-center justify-between">
-//                 <div>
-//                   <input
-//                     ref={fileInputRef}
-//                     type="file"
-//                     accept="image/*"
-//                     onChange={handleImageChange}
-//                     className="hidden"
-//                   />
-//                   <button
-//                     type="button"
-//                     disabled={aiLoading || approvalLoading || imageUploading}
-//                     onClick={() => fileInputRef.current?.click()}
-//                     aria-label="Attach image"
-//                     className="grid size-8 place-items-center rounded-lg text-zinc-400 transition hover:bg-white/10 hover:text-white disabled:opacity-50"
-//                   >
-//                     <ImagePlus size={16} />
-//                   </button>
-//                 </div>
-
-//                 <div className="flex items-center gap-2">
-//                   <button
-//                     type="button"
-//                     disabled={aiLoading || approvalLoading || imageUploading}
-//                     onClick={handleNewChat}
-//                     className="h-8 rounded-lg px-3 text-xs text-zinc-400 transition hover:bg-white/10 hover:text-white disabled:opacity-50"
-//                   >
-//                     New Chat
-//                   </button>
-//                   <button
-//                     disabled={
-//                       aiLoading ||
-//                       approvalLoading ||
-//                       imageUploading ||
-//                       Boolean(pendingApproval) ||
-//                       (!message.trim() && !selectedImage)
-//                     }
-//                     type="submit"
-//                     aria-label="Send message"
-//                     className={`grid size-8 shrink-0 place-items-center ${whiteBtn} disabled:bg-white/10 disabled:text-zinc-500`}
-//                   >
-//                     <ArrowUpIcon size={16} />
-//                   </button>
-//                 </div>
-//               </div>
-//             </form>
-//           </div>
+//           <PromptComposer
+//             message={message}
+//             setMessage={setMessage}
+//             selectedAgent={selectedAgent}
+//             selectedAgentObj={selectedAgentObj}
+//             knowledgeDocs={knowledgeDocs}
+//             setKnowledgeDocs={setKnowledgeDocs}
+//             imagePreview={imagePreview}
+//             selectedImage={selectedImage}
+//             aiLoading={aiLoading}
+//             approvalLoading={approvalLoading}
+//             imageUploading={imageUploading}
+//             pendingApproval={pendingApproval}
+//             onImageChange={handleImageChange}
+//             onClearImage={clearSelectedImage}
+//             onNewChat={handleNewChat}
+//             onSubmit={handleSubmit}
+//           />
 //         </section>
 //       </div>
 //     </div>
@@ -1097,9 +412,8 @@
 
 
 
-
 import React, { useEffect, useRef, useState } from "react";
-import { Workflow } from "lucide-react";
+import { History, MessageSquare, Plus, Trash2, Workflow, X } from "lucide-react";
 
 import { useAppContext } from "../../context/AppContext";
 import { useAgent } from "../../context/AgentContext";
@@ -1110,6 +424,8 @@ import MessageBubble from "../../components/automateAi/home/MessageBubble";
 import ApprovalCard from "../../components/automateAi/home/ApprovalCard";
 import PromptComposer from "../../components/automateAi/home/PromptComposer";
 
+const STORAGE_KEY_PREFIX = "automate_thread_";
+
 function Home() {
   const [logoutLoading, setLogoutLoading] = useState(false);
   const [messages, setMessages] = useState([]);
@@ -1119,9 +435,16 @@ function Home() {
   const [imagePreview, setImagePreview] = useState("");
   const [uploadedImage, setUploadedImage] = useState(null);
   const [imageUploading, setImageUploading] = useState(false);
+  const [knowledgeDocs, setKnowledgeDocs] = useState([]);
 
   const [pendingApproval, setPendingApproval] = useState(null);
   const [approvalLoading, setApprovalLoading] = useState(false);
+
+  // Chat History State
+  const [threadId, setThreadId] = useState("");
+  const [chatHistory, setChatHistory] = useState([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
 
   const messagesEndRef = useRef(null);
 
@@ -1134,15 +457,105 @@ function Home() {
     sendChat,
     sendAgentChat,
     resumeAgent,
+    fetchKnowledgeDocs,
+    fetchChatHistory,
+    fetchChatSession,
+    deleteChatSession,
   } = useAgent();
+
+  const activeAgentKey = selectedAgent || "global";
 
   useEffect(() => {
     fetchAgents();
   }, [fetchAgents]);
 
   useEffect(() => {
+    let active = true;
+    fetchKnowledgeDocs(activeAgentKey).then((docs) => {
+      if (active) setKnowledgeDocs(docs);
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeAgentKey, fetchKnowledgeDocs]);
+
+  // Load saved thread + history list whenever user switches between Default Chat & Agents
+  useEffect(() => {
+    let active = true;
+    const storageKey = `${STORAGE_KEY_PREFIX}${activeAgentKey}`;
+    const savedThreadId = localStorage.getItem(storageKey);
+
+    setPendingApproval(null);
+    setHistoryLoading(true);
+
+    Promise.all([
+      fetchChatHistory(activeAgentKey),
+      savedThreadId ? fetchChatSession(savedThreadId) : Promise.resolve(null),
+    ])
+      .then(([sessions, session]) => {
+        if (!active) return;
+        setChatHistory(sessions);
+
+        if (session?.messages?.length) {
+          setThreadId(session.threadId);
+          setMessages(session.messages);
+        } else {
+          const freshThread =
+            savedThreadId || `${activeAgentKey}_${Date.now()}`;
+          localStorage.setItem(storageKey, freshThread);
+          setThreadId(freshThread);
+          setMessages([]);
+        }
+      })
+      .finally(() => {
+        if (active) setHistoryLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeAgentKey, fetchChatHistory, fetchChatSession]);
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, pendingApproval, aiLoading]);
+
+  const refreshHistoryList = async () => {
+    const sessions = await fetchChatHistory(activeAgentKey);
+    setChatHistory(sessions);
+  };
+
+  const handleSelectSession = async (targetThreadId) => {
+    if (aiLoading || approvalLoading || targetThreadId === threadId) {
+      setHistoryOpen(false);
+      return;
+    }
+    const session = await fetchChatSession(targetThreadId);
+    if (session) {
+      setThreadId(session.threadId);
+      localStorage.setItem(
+        `${STORAGE_KEY_PREFIX}${activeAgentKey}`,
+        session.threadId
+      );
+      setMessages(session.messages || []);
+      setPendingApproval(null);
+    }
+    setHistoryOpen(false);
+  };
+
+  const handleDeleteSession = async (e, targetThreadId) => {
+    e.stopPropagation();
+    const ok = await deleteChatSession(targetThreadId);
+    if (!ok) return;
+
+    setChatHistory((prev) =>
+      prev.filter((item) => item.threadId !== targetThreadId)
+    );
+
+    if (targetThreadId === threadId) {
+      handleNewChat();
+    }
+  };
 
   const handleLogout = async () => {
     try {
@@ -1287,6 +700,15 @@ function Home() {
       return;
     }
 
+    const activeThreadId = threadId || `${activeAgentKey}_${Date.now()}`;
+    if (!threadId) {
+      setThreadId(activeThreadId);
+      localStorage.setItem(
+        `${STORAGE_KEY_PREFIX}${activeAgentKey}`,
+        activeThreadId
+      );
+    }
+
     try {
       setAiLoading(true);
       let image = uploadedImage;
@@ -1315,7 +737,14 @@ function Home() {
       setMessage("");
 
       if (!selectedAgent) {
-        const res = await sendChat(activeText);
+        const res = await sendChat(activeText, activeThreadId);
+        if (res?.threadId) {
+          setThreadId(res.threadId);
+          localStorage.setItem(
+            `${STORAGE_KEY_PREFIX}${activeAgentKey}`,
+            res.threadId
+          );
+        }
         setMessages((prev) => [
           ...prev,
           {
@@ -1327,9 +756,23 @@ function Home() {
           },
         ]);
         clearSelectedImage();
+        refreshHistoryList();
         return;
       } else {
-        const res = await sendAgentChat(finalMessage, selectedAgent);
+        const res = await sendAgentChat(
+          finalMessage,
+          selectedAgent,
+          activeThreadId
+        );
+        if (res?.threadId) {
+          setThreadId(res.threadId);
+          localStorage.setItem(
+            `${STORAGE_KEY_PREFIX}${activeAgentKey}`,
+            res.threadId
+          );
+        }
+        refreshHistoryList();
+
         if (res?.interrupted && createPendingApproval(res)) {
           clearSelectedImage();
           return;
@@ -1366,7 +809,11 @@ function Home() {
     try {
       if (!pendingApproval || approvalLoading) return;
       setApprovalLoading(true);
-      const res = await resumeAgent({ approved, agent: selectedAgent });
+      const res = await resumeAgent({
+        approved,
+        agent: selectedAgent,
+        threadId,
+      });
 
       if (res?.interrupted && createPendingApproval(res)) {
         clearSelectedImage();
@@ -1390,6 +837,7 @@ function Home() {
       ]);
 
       setPendingApproval(null);
+      refreshHistoryList();
     } catch (error) {
       console.error(error);
       setMessages((prev) => [
@@ -1406,10 +854,17 @@ function Home() {
 
   const handleNewChat = () => {
     if (aiLoading || imageUploading || approvalLoading) return;
+    const freshThreadId = `${activeAgentKey}_${Date.now()}`;
+    setThreadId(freshThreadId);
+    localStorage.setItem(
+      `${STORAGE_KEY_PREFIX}${activeAgentKey}`,
+      freshThreadId
+    );
     setMessages([]);
     setMessage("");
     clearSelectedImage();
     setPendingApproval(null);
+    setHistoryOpen(false);
   };
 
   const selectedAgentObj = agents?.find((a) => a._id === selectedAgent);
@@ -1426,6 +881,80 @@ function Home() {
         className="pointer-events-none absolute -top-24 left-1/2 h-64 w-[38rem] -translate-x-1/2 rounded-full bg-cyan-500/[0.06] blur-3xl"
       />
 
+      {/* Slide-out Chat History Drawer */}
+      {historyOpen && (
+        <div className="fixed inset-0 z-50 flex">
+          <div
+            onClick={() => setHistoryOpen(false)}
+            className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+          />
+          <aside className="relative z-10 flex w-72 flex-col border-r border-white/10 bg-[#0b0b0f] p-4 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-medium text-white/90">
+                <History size={16} className="text-indigo-400" />
+                <span>Chat History</span>
+              </div>
+              <button
+                onClick={() => setHistoryOpen(false)}
+                className="rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <button
+              onClick={handleNewChat}
+              className="mb-3 flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-300 transition hover:bg-indigo-500/25"
+            >
+              <Plus size={14} />
+              New Chat
+            </button>
+
+            <div className="flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {historyLoading ? (
+                <p className="py-6 text-center text-xs text-white/40">
+                  Loading history...
+                </p>
+              ) : chatHistory.length === 0 ? (
+                <p className="py-6 text-center text-xs text-white/40">
+                  No saved chats yet.
+                </p>
+              ) : (
+                chatHistory.map((item) => {
+                  const isCurrent = item.threadId === threadId;
+                  return (
+                    <div
+                      key={item.threadId}
+                      onClick={() => handleSelectSession(item.threadId)}
+                      className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs transition ${
+                        isCurrent
+                          ? "border border-indigo-500/30 bg-indigo-500/15 text-white"
+                          : "text-white/65 hover:bg-white/[0.06] hover:text-white"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <MessageSquare
+                          size={13}
+                          className="shrink-0 text-white/40"
+                        />
+                        <span className="truncate">{item.title}</span>
+                      </div>
+                      <button
+                        onClick={(e) => handleDeleteSession(e, item.threadId)}
+                        title="Delete chat"
+                        className="opacity-0 transition group-hover:opacity-100 text-white/40 hover:text-red-400"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
       <div className="relative z-10 flex min-h-0 flex-1 flex-col">
         <AutomateHeader
           user={user}
@@ -1438,7 +967,24 @@ function Home() {
         />
 
         <section className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col px-3 sm:px-6">
-          <div className="flex-1 space-y-6 overflow-y-auto py-6">
+          {/* Subtle History Toggle Bar */}
+          <div className="flex items-center justify-between pt-2">
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-white/70 transition hover:border-white/20 hover:bg-white/[0.08] hover:text-white"
+            >
+              <History size={13} className="text-indigo-400" />
+              <span>History</span>
+              {chatHistory.length > 0 && (
+                <span className="rounded-full bg-white/10 px-1.5 py-0.2 text-[10px] text-white/70">
+                  {chatHistory.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex-1 space-y-6 overflow-y-auto py-4">
             {messages.length === 0 && !pendingApproval && !aiLoading ? (
               <EmptyState
                 selectedAgentObj={selectedAgentObj}
@@ -1475,7 +1021,10 @@ function Home() {
           <PromptComposer
             message={message}
             setMessage={setMessage}
+            selectedAgent={selectedAgent}
             selectedAgentObj={selectedAgentObj}
+            knowledgeDocs={knowledgeDocs}
+            setKnowledgeDocs={setKnowledgeDocs}
             imagePreview={imagePreview}
             selectedImage={selectedImage}
             aiLoading={aiLoading}

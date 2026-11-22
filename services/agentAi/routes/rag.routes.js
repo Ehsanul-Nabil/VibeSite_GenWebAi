@@ -1,6 +1,6 @@
 import express from "express";
 import multer from "multer";
-import { isAuth } from "../middlewares/isAuth.js";
+import protect from "../middleware/protect.js"
 import {
   uploadKnowledgeDocument,
   getUserDocuments,
@@ -14,8 +14,8 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB max
 });
 
-router.get("/", isAuth, getUserDocuments);
-router.post("/upload", isAuth, upload.single("file"), uploadKnowledgeDocument);
-router.delete("/:docId", isAuth, deleteKnowledgeDocument);
+router.get("/", protect, getUserDocuments);
+router.post("/upload", protect, upload.single("file"), uploadKnowledgeDocument);
+router.delete("/:docId", protect, deleteKnowledgeDocument);
 
 export default router;

@@ -18,32 +18,52 @@ export const searchKnowledgeBase = async ({ query, userId, agentId }) => {
         : "global",
   };
 
-  const results = await KnowledgeChunk.aggregate([
-    {
-      $vectorSearch: {
-        index: "vector_index",
-        path: "embedding",
-        queryVector,
-        numCandidates: 50,
-        limit: 5,
-        filter,
+  // Run semantic vector search + cover-page/header chunk fetch in parallel
+  const [vectorResults, headerChunks] = await Promise.all([
+    KnowledgeChunk.aggregate([
+      {
+        $vectorSearch: {
+          index: "vector_index",
+          path: "embedding",
+          queryVector,
+          numCandidates: 60,
+          limit: 6,
+          filter,
+        },
       },
-    },
-    {
-      $project: {
-        _id: 0,
-        fileName: 1,
-        content: 1,
-        score: { $meta: "vectorSearchScore" },
+      {
+        $project: {
+          _id: 1,
+          fileName: 1,
+          content: 1,
+          score: { $meta: "vectorSearchScore" },
+        },
       },
-    },
+    ]),
+    KnowledgeChunk.find(filter)
+      .sort({ _id: 1 })
+      .limit(2)
+      .select("_id fileName content")
+      .lean(),
   ]);
 
-  if (!results.length) {
+  // Merge & deduplicate so cover-page metadata (names, IDs, teacher, title) is never dropped
+  const seenIds = new Set();
+  const mergedResults = [];
+
+  for (const item of [...vectorResults, ...headerChunks]) {
+    const idStr = String(item._id);
+    if (!seenIds.has(idStr)) {
+      seenIds.add(idStr);
+      mergedResults.push(item);
+    }
+  }
+
+  if (!mergedResults.length) {
     return "No relevant documents found in the user's knowledge base.";
   }
 
-  return results
+  return mergedResults
     .map((r, i) => `[Source ${i + 1}: ${r.fileName}]\n${r.content}`)
     .join("\n\n---\n\n");
 };

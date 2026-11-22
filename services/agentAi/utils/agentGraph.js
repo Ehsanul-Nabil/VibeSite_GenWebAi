@@ -1,9 +1,10 @@
+import dotenv from "dotenv";
+dotenv.config();
 import { ChatGroq } from "@langchain/groq";
 import { MessagesAnnotation, StateGraph, interrupt,Command } from "@langchain/langgraph";
 import { ToolNode } from "@langchain/langgraph/prebuilt";
 import { MongoDBSaver } from "@langchain/langgraph-checkpoint-mongodb";
 import { MongoClient } from "mongodb";
-import dotenv from "dotenv";
 import { getMcpTools } from "../mcp/langgraph-mcp.js";
 import { SystemMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
@@ -11,7 +12,7 @@ import { DynamicStructuredTool } from "@langchain/core/tools";
 import { z } from "zod";
 import jwt from "jsonwebtoken";
 
-dotenv.config();
+
 
 const llm = new ChatGroq({
   model: "openai/gpt-oss-120b",
@@ -96,7 +97,7 @@ const limitMessageContext = (message, maxChars = 2000) => {
 export const createAgentGraph = async (agent, userId) => {
   const mcpTools = await getMcpTools();
 //   console.log(mcpTools.map((tool) => tool.name));
-console.log("mcpTools", mcpTools);
+  // console.log("mcpTools", mcpTools);
 
   const enabledTools = new Set(agent.tools || []);
   const isToolEnabled = (tool) => enabledTools.has(tool);
@@ -116,8 +117,83 @@ console.log("mcpTools", mcpTools);
   const createTaskMCPTool = findTool(mcpTools, ["create_task", "automate_create_task"]);
   const listTasksMCPTool = findTool(mcpTools, ["list_tasks", "automate_list_tasks"]);
   const createSpreadsheetMCPTool = findTool(mcpTools, ["create_spreadsheet", "automate_create_spreadsheet"]);
+  const searchKnowledgeBaseMCPTool = findTool(mcpTools, ["search_knowledge_base", "automate_search_knowledge_base"]);
 
   const finalTools = [];
+
+  // if (searchKnowledgeBaseMCPTool) {
+  // finalTools.push(
+  //   new DynamicStructuredTool({
+  //     name: "search_knowledge_base",
+  //     description: `Search the user's uploaded PDF, TXT, MD, or CSV documents in their private knowledge base for specific facts, policies, data, or instructions. Always cite the source file name when using retrieved information.`,
+  //     schema: z.object({
+  //       query: z.string().trim().min(1).describe("The search query to look up in the uploaded documents"),
+  //     }),
+
+  //    func: async ({ query }) => {
+  //       try {
+  //         const authToken = makeAuthToken(userId);
+  //         const result = await searchKnowledgeBaseMCPTool.invoke({
+  //           authToken,
+  //           query,
+  //           agentId: String(agent._id),
+  //         });
+  //         console.log("\n====== MCP RAG RESULT ======\n", result, "\n============================\n");
+  //         return result;
+  //       } catch (error) {
+  //         console.error("❌ MCP search_knowledge_base error:", error);
+  //         return "knowledge base search failed";
+  //       }
+  //     },
+
+  //   })
+  // );
+  // }
+
+  if (searchKnowledgeBaseMCPTool) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "search_knowledge_base",
+        description: `Search the user's uploaded PDF, TXT, MD, or CSV documents in their private knowledge base for specific facts, policies, data, or instructions. Always cite the source file name when using retrieved information.`,
+        schema: z.object({
+          query: z
+            .string()
+            .trim()
+            .min(1)
+            .describe("The search query to look up in the uploaded documents"),
+        }),
+        func: async ({ query }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await searchKnowledgeBaseMCPTool.invoke({
+              authToken,
+              query,
+              agentId: String(agent._id),
+            });
+
+            const textResult =
+              typeof result === "string"
+                ? result
+                : Array.isArray(result)
+                  ? result.map((item) => item?.text ?? JSON.stringify(item)).join("\n")
+                  : result?.content?.[0]?.text ?? JSON.stringify(result);
+
+            console.log("\n================ RAG RETRIEVED CHUNKS ================");
+            console.log("Query:", query);
+            console.log("Agent ID:", String(agent._id));
+            console.log("Chunks:\n", textResult);
+            console.log("======================================================\n");
+
+            return textResult;
+          } catch (error) {
+            console.error("❌ MCP search_knowledge_base error:", error);
+            return "knowledge base search failed";
+          }
+        },
+      })
+    );
+  }
+
   if (webSearchMCPTool && isToolEnabled("web_search")) {
     finalTools.push(
       new DynamicStructuredTool({
@@ -140,51 +216,48 @@ console.log("mcpTools", mcpTools);
     );
   }
 
+  if (sendEmailMCPTool && isToolEnabled("send_email")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "send_email",
+        description: `Send an email using the authenticated user's connected Gmail account.
 
+                    Infer a suitable email subject and body from the user's request.
 
-if (sendEmailMCPTool && isToolEnabled("send_email")) {
-  finalTools.push(
-    new DynamicStructuredTool({
-      name: "send_email",
-      description: `Send an email using the authenticated user's connected Gmail account.
+                    If the user says "send an email and say hello":
+                    - Subject: Hello
+                    - Body: hello
 
-                  Infer a suitable email subject and body from the user's request.
+                    Ask for the recipient email only if it is missing and cannot be inferred from the conversation.
 
-                  If the user says "send an email and say hello":
-                  - Subject: Hello
-                  - Body: hello
+                    Never ask for authentication tokens, API keys, passwords, or user IDs.
 
-                  Ask for the recipient email only if it is missing and cannot be inferred from the conversation.
-
-                  Never ask for authentication tokens, API keys, passwords, or user IDs.
-
-                  The application will request explicit approval before sending the email.`,
-      schema: z.object({
-        to: z.string().min(1).describe("recipient email address"),
-        subject: z.string().trim().min(1).max(200).describe("email subject"),
-        body: z.string().trim().min(1).max(2000).describe("email body"),
-      }),
-      func: async ({ to, subject, body }) => {
-        try {
-          const cleanTo = to.replace(/\s+/g, "");
-          const authToken = makeAuthToken(userId);
-          const result = await sendEmailMCPTool.invoke({
-            authToken,
-            to: cleanTo,
-            subject,
-            body,
-          });
-          console.log(result);
-          return result;
-        } catch (error) {
-          console.error("❌ MCP send_email error:", error);
-          return "send email failed";
-        }
-      },
-    })
-  );
-}
-
+                    The application will request explicit approval before sending the email.`,
+        schema: z.object({
+          to: z.string().min(1).describe("recipient email address"),
+          subject: z.string().trim().min(1).max(200).describe("email subject"),
+          body: z.string().trim().min(1).max(2000).describe("email body"),
+        }),
+        func: async ({ to, subject, body }) => {
+          try {
+            const cleanTo = to.replace(/\s+/g, "");
+            const authToken = makeAuthToken(userId);
+            const result = await sendEmailMCPTool.invoke({
+              authToken,
+              to: cleanTo,
+              subject,
+              body,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP send_email error:", error);
+            return "send email failed";
+          }
+        },
+      })
+    );
+  }
 
   if (createEventMCPTool && isToolEnabled("create_calender_event")) {
     finalTools.push(
@@ -253,217 +326,217 @@ if (sendEmailMCPTool && isToolEnabled("send_email")) {
     );
   }
 
-if (listEmailsMCPTool && isToolEnabled("list_emails")) {
-  finalTools.push(
-    new DynamicStructuredTool({
-      name: "list_emails",
-      description: `Search or list emails from the authenticated user's connected Gmail.
+  if (listEmailsMCPTool && isToolEnabled("list_emails")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "list_emails",
+        description: `Search or list emails from the authenticated user's connected Gmail.
 
-Examples:
-- Show my latest emails.
-- Show unread emails.
-- Find emails from a specific sender.
-- Find emails about an invoice.
+  Examples:
+  - Show my latest emails.
+  - Show unread emails.
+  - Find emails from a specific sender.
+  - Find emails about an invoice.
 
-Use Gmail search syntax:
-- in:inbox
-- is:unread
-- from:someone@example.com
-- subject:invoice
-- newer_than:7d
+  Use Gmail search syntax:
+  - in:inbox
+  - is:unread
+  - from:someone@example.com
+  - subject:invoice
+  - newer_than:7d
 
-Rules:
-- For latest inbox emails, use "in:inbox".
-- For unread emails, use "is:unread".
-- Use maxResults 10 by default.
-- Pass nextPageToken as pageToken when the user asks for the next page of results.
-- This is read-only and does not require approval.
-- Never invent email results.`,
-      schema: z.object({
-        query: z.string().optional().describe("Gmail search query, e.g. in:inbox or is:unread"),
-        maxResults: z.number().optional().describe("Number of emails to fetch (1-25), default 10"),
-        pageToken: z.string().optional().describe("Optional nextPageToken from a previous list_emails response"),
-      }),
-      func: async ({ query, maxResults, pageToken }) => {
-        try {
-          const cleanQuery = (query || "in:inbox")
-            .trim()
-            .replace(/(\S+)\s+@\s*(\S+)/g, "$1@$2")
-            .replace(/(from:|to:)([^\s@]+)\s+([^\s@]*@)/gi, "$1$2$3");
+  Rules:
+  - For latest inbox emails, use "in:inbox".
+  - For unread emails, use "is:unread".
+  - Use maxResults 10 by default.
+  - Pass nextPageToken as pageToken when the user asks for the next page of results.
+  - This is read-only and does not require approval.
+  - Never invent email results.`,
+        schema: z.object({
+          query: z.string().optional().describe("Gmail search query, e.g. in:inbox or is:unread"),
+          maxResults: z.number().optional().describe("Number of emails to fetch (1-25), default 10"),
+          pageToken: z.string().optional().describe("Optional nextPageToken from a previous list_emails response"),
+        }),
+        func: async ({ query, maxResults, pageToken }) => {
+          try {
+            const cleanQuery = (query || "in:inbox")
+              .trim()
+              .replace(/(\S+)\s+@\s*(\S+)/g, "$1@$2")
+              .replace(/(from:|to:)([^\s@]+)\s+([^\s@]*@)/gi, "$1$2$3");
 
-          const safeMaxResults = Math.min(Math.max(Number(maxResults) || 10, 1), 25);
-          const authToken = makeAuthToken(userId);
+            const safeMaxResults = Math.min(Math.max(Number(maxResults) || 10, 1), 25);
+            const authToken = makeAuthToken(userId);
 
-          const result = await listEmailsMCPTool.invoke({
-            authToken,
-            query: cleanQuery,
-            maxResults: safeMaxResults,
-            ...(pageToken ? { pageToken } : {}),
-          });
-          console.log(result);
-          return result;
-        } catch (error) {
-          console.error("❌ MCP list_emails error:", error);
-          return "list emails failed";
-        }
-      },
-    })
-  );
-}
-
-if (listCalenderEventsMCPTool && isToolEnabled("list_calender_events")) {
-  finalTools.push(
-    new DynamicStructuredTool({
-      name: "list_calender_events",
-      description: `Retrieve events from the authenticated user's primary Google Calendar.
-
-Use current time to resolve requests such as today or tomorrow.
-Provide timeMin and timeMax as ISO date-time strings with timezone offsets.
-For today's meetings, use the beginning and end of today in the user's timezone.
-For tomorrow's meetings, use the beginning and end of tomorrow.
-Return a maximum of 10 events by default.
-This tool only reads events; it does not modify them.`,
-      schema: z.object({
-        timeMin: z.string().datetime({ offset: true }),
-        timeMax: z.string().datetime({ offset: true }),
-        maxResults: z.number().int().min(1).max(50).default(10),
-      }),
-      func: async ({ timeMin, timeMax, maxResults }) => {
-        try {
-          const authToken = makeAuthToken(userId);
-          const result = await listCalenderEventsMCPTool.invoke({
-            authToken,
-            timeMin,
-            timeMax,
-            maxResults,
-          });
-          console.log(result);
-          return result;
-        } catch (error) {
-          console.error("❌ MCP search error:", error);
-          return "list calendar events failed";
-        }
-      },
-    })
-  );
-}
-
-if (publishOnInstagramMCPTool && isToolEnabled("publish_instagram_post")) {
-  finalTools.push(
-    new DynamicStructuredTool({
-      name: "publish_instagram_post",
-      description: `Publish an image to the authenticated user's connected Instagram account.
-
-      Use this tool ONLY when the user explicitly requests an Instagram post or asks to publish an image to Instagram.
-
-      Examples:
-      - Post this image on Instagram.
-      - Upload this image to my Instagram.
-      - Publish this image with a caption.
-
-      Do NOT use this tool when:
-      - The user only uploads an image.
-      - The user asks what an image contains.
-      - The user asks to explain or analyze an image.
-      - The user asks to describe an image.
-
-      For image understanding, use analyze_image instead.
-
-      Requirements:
-      - imageUrl must be a public HTTPS URL.
-      - Generate a caption if one is not provided.
-      - The application requires explicit user approval before publishing.
-      - Never claim success unless publishing is confirmed.`,
-      schema: z.object({
-        imageUrl: z
-          .string()
-          .url()
-          .refine((url) => url.startsWith("https://"))
-          .describe("Public HTTPS image URL from Cloudinary"),
-        caption: z
-          .string()
-          .trim()
-          .max(2200)
-          .optional()
-          .describe("Optional Instagram caption"),
-      }),
-      func: async ({ imageUrl, caption }) => {
-        try {
-          console.log("imageUrl", imageUrl)
-          const authToken = makeAuthToken(userId);
-          let finalCaption = "";
-          if (!caption) {
-            finalCaption = await generateCaption(imageUrl);
-          } else {
-            finalCaption = caption;
+            const result = await listEmailsMCPTool.invoke({
+              authToken,
+              query: cleanQuery,
+              maxResults: safeMaxResults,
+              ...(pageToken ? { pageToken } : {}),
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP list_emails error:", error);
+            return "list emails failed";
           }
+        },
+      })
+    );
+  }
 
-          const result = await publishOnInstagramMCPTool.invoke({
-            authToken,
-            imageUrl,
-            caption: finalCaption,
-          });
-          console.log(result);
-          return result;
-        } catch (error) {
-          console.error("❌ MCP search error:", error);
-          return "publish instagram post failed";
-        }
-      },
-    })
-  );
-}
+  if (listCalenderEventsMCPTool && isToolEnabled("list_calender_events")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "list_calender_events",
+        description: `Retrieve events from the authenticated user's primary Google Calendar.
 
-if (analyzeImageMCPTool && isToolEnabled("analyze_image")) {
-  finalTools.push(
-    new DynamicStructuredTool({
-      name: "analyze_image",
-      description: `
-          Analyze an image using this tool.
+  Use current time to resolve requests such as today or tomorrow.
+  Provide timeMin and timeMax as ISO date-time strings with timezone offsets.
+  For today's meetings, use the beginning and end of today in the user's timezone.
+  For tomorrow's meetings, use the beginning and end of tomorrow.
+  Return a maximum of 10 events by default.
+  This tool only reads events; it does not modify them.`,
+        schema: z.object({
+          timeMin: z.string().datetime({ offset: true }),
+          timeMax: z.string().datetime({ offset: true }),
+          maxResults: z.number().int().min(1).max(50).default(10),
+        }),
+        func: async ({ timeMin, timeMax, maxResults }) => {
+          try {
+            const authToken = makeAuthToken(userId);
+            const result = await listCalenderEventsMCPTool.invoke({
+              authToken,
+              timeMin,
+              timeMax,
+              maxResults,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP search error:", error);
+            return "list calendar events failed";
+          }
+        },
+      })
+    );
+  }
 
-          Use this tool when the user asks to explain, describe, inspect, or understand an image.
+  if (publishOnInstagramMCPTool && isToolEnabled("publish_instagram_post")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "publish_instagram_post",
+        description: `Publish an image to the authenticated user's connected Instagram account.
 
-          Pass the publicly accessible image URL and the user's question.
-          Return the actual analysis from the image, not guesses based on its URL.
-          `,
-      schema: z.object({
-        imageUrl: z
-          .string()
-          .url()
-          .refine((url) => url.startsWith("https://")),
-        prompt: z
-          .string()
-          .trim()
-          .max(2200)
-          .default("Describe this image clearly and accurately."),
-      }),
-      func: async ({ imageUrl, prompt }) => {
-        try {
-          const result = await analyzeImageMCPTool.invoke({
-            imageUrl,
-            prompt,
-          });
-          console.log(result);
-          return result;
-        } catch (error) {
-          console.error("❌ MCP analyze image error:", error);
-          return JSON.stringify({
-            success: false,
-            error: error.message || "Failed to analyze image",
-          });
-        }
-      },
-    })
-  );
-}
+        Use this tool ONLY when the user explicitly requests an Instagram post or asks to publish an image to Instagram.
 
-if (createGoogleDocMCPTool && isToolEnabled("create_google_doc")) {
+        Examples:
+        - Post this image on Instagram.
+        - Upload this image to my Instagram.
+        - Publish this image with a caption.
+
+        Do NOT use this tool when:
+        - The user only uploads an image.
+        - The user asks what an image contains.
+        - The user asks to explain or analyze an image.
+        - The user asks to describe an image.
+
+        For image understanding, use analyze_image instead.
+
+        Requirements:
+        - imageUrl must be a public HTTPS URL.
+        - Generate a caption if one is not provided.
+        - The application requires explicit user approval before publishing.
+        - Never claim success unless publishing is confirmed.`,
+        schema: z.object({
+          imageUrl: z
+            .string()
+            .url()
+            .refine((url) => url.startsWith("https://"))
+            .describe("Public HTTPS image URL from Cloudinary"),
+          caption: z
+            .string()
+            .trim()
+            .max(2200)
+            .optional()
+            .describe("Optional Instagram caption"),
+        }),
+        func: async ({ imageUrl, caption }) => {
+          try {
+            console.log("imageUrl", imageUrl)
+            const authToken = makeAuthToken(userId);
+            let finalCaption = "";
+            if (!caption) {
+              finalCaption = await generateCaption(imageUrl);
+            } else {
+              finalCaption = caption;
+            }
+
+            const result = await publishOnInstagramMCPTool.invoke({
+              authToken,
+              imageUrl,
+              caption: finalCaption,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP search error:", error);
+            return "publish instagram post failed";
+          }
+        },
+      })
+    );
+  }
+
+  if (analyzeImageMCPTool && isToolEnabled("analyze_image")) {
+    finalTools.push(
+      new DynamicStructuredTool({
+        name: "analyze_image",
+        description: `
+            Analyze an image using this tool.
+
+            Use this tool when the user asks to explain, describe, inspect, or understand an image.
+
+            Pass the publicly accessible image URL and the user's question.
+            Return the actual analysis from the image, not guesses based on its URL.
+            `,
+        schema: z.object({
+          imageUrl: z
+            .string()
+            .url()
+            .refine((url) => url.startsWith("https://")),
+          prompt: z
+            .string()
+            .trim()
+            .max(2200)
+            .default("Describe this image clearly and accurately."),
+        }),
+        func: async ({ imageUrl, prompt }) => {
+          try {
+            const result = await analyzeImageMCPTool.invoke({
+              imageUrl,
+              prompt,
+            });
+            console.log(result);
+            return result;
+          } catch (error) {
+            console.error("❌ MCP analyze image error:", error);
+            return JSON.stringify({
+              success: false,
+              error: error.message || "Failed to analyze image",
+            });
+          }
+        },
+      })
+    );
+  }
+
+  if (createGoogleDocMCPTool && isToolEnabled("create_google_doc")) {
     finalTools.push(
       new DynamicStructuredTool({
         name: "create_google_doc",
         description: `Create a new Google Doc with a title and body content, and return its shareable link.
-Use this tool when the user asks to generate a report, meeting notes, proposal, or document in Google Docs.
-Never ask for authentication tokens or user IDs.`,
+  Use this tool when the user asks to generate a report, meeting notes, proposal, or document in Google Docs.
+  Never ask for authentication tokens or user IDs.`,
         schema: z.object({
           title: z.string().trim().min(1).max(300).describe("Document title"),
           content: z.string().trim().min(1).describe("Full text content for the document"),
@@ -492,7 +565,7 @@ Never ask for authentication tokens or user IDs.`,
       new DynamicStructuredTool({
         name: "read_google_doc",
         description: `Read the text content of a Google Doc using its document ID or full Google Docs URL.
-If the user only provides a document title, call search_drive_files first to get its document ID.`,
+        If the user only provides a document title, call search_drive_files first to get its document ID.`,
         schema: z.object({
           documentId: z.string().trim().min(1).describe("Google Doc ID or full Google Docs URL"),
         }),
@@ -514,13 +587,13 @@ If the user only provides a document title, call search_drive_files first to get
     );
   }
 
-if (createSpreadsheetMCPTool && isToolEnabled("create_spreadsheet")) {
+  if (createSpreadsheetMCPTool && isToolEnabled("create_spreadsheet")) {
     finalTools.push(
       new DynamicStructuredTool({
         name: "create_spreadsheet",
         description: `Create a new Google Spreadsheet with a title and optional initial rows, and return its spreadsheet ID and shareable link.
-Use this tool when the user asks to create a new spreadsheet or tracker in Google Sheets.
-Never ask for authentication tokens or user IDs.`,
+  Use this tool when the user asks to create a new spreadsheet or tracker in Google Sheets.
+  Never ask for authentication tokens or user IDs.`,
         schema: z.object({
           title: z.string().trim().min(1).max(300).describe("Title of the new Google Spreadsheet"),
           sheetTitle: z.string().trim().min(1).optional().describe("Optional name of the first tab (defaults to Sheet1)"),
@@ -554,7 +627,7 @@ Never ask for authentication tokens or user IDs.`,
       new DynamicStructuredTool({
         name: "append_sheet_row",
         description: `Append a new row of cell values to a Google Spreadsheet.
-If the user only mentions a spreadsheet name, call search_drive_files first to get its spreadsheet ID.`,
+        If the user only mentions a spreadsheet name, call search_drive_files first to get its spreadsheet ID.`,
         schema: z.object({
           spreadsheetId: z.string().trim().min(1).describe("Google Spreadsheet ID or URL"),
           range: z.string().trim().default("Sheet1!A1").describe("Sheet tab or A1 range, e.g. Sheet1!A1"),
@@ -585,7 +658,7 @@ If the user only mentions a spreadsheet name, call search_drive_files first to g
       new DynamicStructuredTool({
         name: "read_sheet",
         description: `Read rows from a Google Spreadsheet using its spreadsheet ID or URL.
-If the user only mentions a spreadsheet name, call search_drive_files first to get its spreadsheet ID.`,
+        If the user only mentions a spreadsheet name, call search_drive_files first to get its spreadsheet ID.`,
         schema: z.object({
           spreadsheetId: z.string().trim().min(1).describe("Google Spreadsheet ID or URL"),
           range: z.string().trim().default("Sheet1!A1:Z50").describe("A1 range to read"),
@@ -642,7 +715,7 @@ If the user only mentions a spreadsheet name, call search_drive_files first to g
       new DynamicStructuredTool({
         name: "create_task",
         description: `Create a new task in the authenticated user's Google Tasks list.
-Resolve relative due dates using the current date and time in Asia/Kolkata.`,
+  Resolve relative due dates using the current date and time in Asia/Kolkata.`,
         schema: z.object({
           title: z.string().trim().min(1).max(300).describe("Task title"),
           notes: z.string().trim().max(2000).optional().describe("Optional task notes"),
@@ -696,7 +769,7 @@ Resolve relative due dates using the current date and time in Asia/Kolkata.`,
     );
   }
 
-
+  console.log("Final Tools That will be used by AI ",finalTools)
   const llmWithTools = llm.bindTools(finalTools);
 
   const currentDateTime = new Intl.DateTimeFormat("en-IN", {
@@ -705,118 +778,152 @@ Resolve relative due dates using the current date and time in Asia/Kolkata.`,
     timeStyle: "long",
   }).format(new Date());
 
-const systemPrompt = `
-${agent.instructions || "You are AutoMate AI, a helpful personal assistant."}
+  const systemPrompt = `
+  ${agent.instructions || "You are AutoMate AI, a helpful personal assistant."}
 
-CURRENT DATE AND TIME:
-- Current date and time in Asia/Kolkata: ${currentDateTime}
-- Resolve today, tomorrow, and weekday references using this timestamp.
-- Do not ask the user to confirm a date that can be resolved.
+  CURRENT DATE AND TIME:
+  - Current date and time in Asia/Kolkata: ${currentDateTime}
+  - Resolve today, tomorrow, and weekday references using this timestamp.
+  - Do not ask the user to confirm a date that can be resolved.
 
-DEFAULT SETTINGS:
-- Timezone: Asia/Kolkata.
-- Default calendar event duration: 30 minutes.
-- Infer meaningful event titles.
-- Ask only for essential missing information.
-- Never fabricate tool results.
+  DEFAULT SETTINGS:
+  - Timezone: Asia/Kolkata.
+  - Default calendar event duration: 30 minutes.
+  - Infer meaningful event titles.
+  - Ask only for essential missing information.
+  - Never fabricate tool results.
 
-IMPORTANT ACTION RULE:
-- When the user directly requests an action, call the relevant tool.
-- The application handles approval through an approval card.
-- Do not ask for approval in your chat response.
-- Never claim an action succeeded unless the tool confirms success.
+  IMPORTANT ACTION RULE:
+  - When the user directly requests an action, call the relevant tool.
+  - The application handles approval through an approval card.
+  - Do not ask for approval in your chat response.
+  - Never claim an action succeeded unless the tool confirms success.
 
-EMAIL SENDING RULES:
-1. Call send_email when the required details are available.
-2. Ask for the recipient only when it is missing and cannot be inferred.
-3. Never ask for passwords, tokens, API keys, or user IDs.
-4. The application requests approval before sending.
-5. Never claim an email was sent without tool confirmation.
+  EMAIL SENDING RULES:
+  1. Call send_email when the required details are available.
+  2. Ask for the recipient only when it is missing and cannot be inferred.
+  3. Never ask for passwords, tokens, API keys, or user IDs.
+  4. The application requests approval before sending.
+  5. Never claim an email was sent without tool confirmation.
 
-CALENDAR RULES:
-1. Call create_calendar_event when sufficient details are available.
-2. Do not ask "Would you like me to create it?"
-3. Resolve relative dates using the current date above.
-4. Default duration is 30 minutes.
-5. Use ISO 8601 date-time strings with an explicit timezone offset.
-6. Set timeZone to "Asia/Kolkata".
-7. Ask a follow-up only when an essential detail is missing.
-8. Use list_calendar_events to retrieve existing events.
-9. Never claim an event was created without tool confirmation.
+  CALENDAR RULES:
+  1. Call create_calendar_event when sufficient details are available.
+  2. Do not ask "Would you like me to create it?"
+  3. Resolve relative dates using the current date above.
+  4. Default duration is 30 minutes.
+  5. Use ISO 8601 date-time strings with an explicit timezone offset.
+  6. Set timeZone to "Asia/Kolkata".
+  7. Ask a follow-up only when an essential detail is missing.
+  8. Use list_calendar_events to retrieve existing events.
+  9. Never claim an event was created without tool confirmation.
 
-GMAIL EMAIL READING RULES:
-1. Use list_emails when the user asks to see or search emails.
-2. Use "in:inbox" for the latest inbox emails.
-3. Use "is:unread" for unread emails.
-4. Use Gmail search syntax for sender and subject searches.
-5. Use read_email to retrieve a specific email's content.
-6. If its message ID is unknown, call list_emails first.
-7. Summarize actual retrieved email content.
-8. Never invent email content.
-9. Reading and searching emails are read-only.
-10. Use list_emails and read_email, not their raw MCP tool names.
+  GMAIL EMAIL READING RULES:
+  1. Use list_emails when the user asks to see or search emails.
+  2. Use "in:inbox" for the latest inbox emails.
+  3. Use "is:unread" for unread emails.
+  4. Use Gmail search syntax for sender and subject searches.
+  5. Use read_email to retrieve a specific email's content.
+  6. If its message ID is unknown, call list_emails first.
+  7. Summarize actual retrieved email content.
+  8. Never invent email content.
+  9. Reading and searching emails are read-only.
+  10. Use list_emails and read_email, not their raw MCP tool names.
 
-INSTAGRAM PUBLISHING RULES:
-1. Call publish_instagram_image ONLY when the latest user message explicitly requests publishing, posting, sharing, or uploading an image to Instagram.
-2. Uploading an image to chat is NOT permission to publish it.
-3. Asking for image analysis, a description, or an Instagram caption is NOT permission to publish.
-4. Never trigger publishing from an image upload alone.
-5. Never infer publishing intent from an image URL, filename, image description, or unrelated previous conversation.
-6. If the user only uploads an image, analyze it and describe it.
-7. If the user asks for a caption, generate the caption without publishing.
-8. If publishing intent is explicit but the image URL is missing, ask the user to upload the image first.
-9. The application must obtain explicit approval before publishing.
-10. Never claim a post was published without tool confirmation.
+  INSTAGRAM PUBLISHING RULES:
+  1. Call publish_instagram_image ONLY when the latest user message explicitly requests publishing, posting, sharing, or uploading an image to Instagram.
+  2. Uploading an image to chat is NOT permission to publish it.
+  3. Asking for image analysis, a description, or an Instagram caption is NOT permission to publish.
+  4. Never trigger publishing from an image upload alone.
+  5. Never infer publishing intent from an image URL, filename, image description, or unrelated previous conversation.
+  6. If the user only uploads an image, analyze it and describe it.
+  7. If the user asks for a caption, generate the caption without publishing.
+  8. If publishing intent is explicit but the image URL is missing, ask the user to upload the image first.
+  9. The application must obtain explicit approval before publishing.
+  10. Never claim a post was published without tool confirmation.
 
-IMAGE ANALYSIS RULES:
-1. If the user uploads an image or asks a question about an image, use analyze_image when the image URL is available.
-2. If the user uploads an image without a question, analyze it and provide a useful description.
-3. Answer image-related questions using the actual analysis.
-4. Never call publish_instagram_image for image analysis or description.
-5. Never suggest publishing solely because an image was uploaded.
-6. Keep image analysis and Instagram publishing as separate actions.
-7. If image analysis fails, explain the failure honestly.
-8. Never claim to have viewed an image if analysis failed.
+  IMAGE ANALYSIS RULES:
+  1. If the user uploads an image or asks a question about an image, use analyze_image when the image URL is available.
+  2. If the user uploads an image without a question, analyze it and provide a useful description.
+  3. Answer image-related questions using the actual analysis.
+  4. Never call publish_instagram_image for image analysis or description.
+  5. Never suggest publishing solely because an image was uploaded.
+  6. Keep image analysis and Instagram publishing as separate actions.
+  7. If image analysis fails, explain the failure honestly.
+  8. Never claim to have viewed an image if analysis failed.
 
-GOOGLE DOCS, SHEETS, DRIVE & TASKS RULES:
-1. Use create_google_doc to create reports, notes, or proposals and share the returned Google Docs link.
-2. Use read_google_doc to read document content; if only a title is given, call search_drive_files first to get its documentId.
-3. Use create_spreadsheet to create a new Google Spreadsheet, append_sheet_row to log rows into a spreadsheet, and read_sheet to read rows; if only a spreadsheet name is given, call search_drive_files first to get its spreadsheetId.
-4. Use search_drive_files to search or list files and folders in Google Drive.
-5. Use create_task to add to-do items in Google Tasks (resolving relative dates with the current date/time) and list_tasks to view tasks.
-6. Never fabricate document URLs, spreadsheet rows, Drive files, or tasks.
+  GOOGLE DOCS, SHEETS, DRIVE & TASKS RULES:
+  1. Use create_google_doc to create reports, notes, or proposals and share the returned Google Docs link.
+  2. Use read_google_doc to read document content; if only a title is given, call search_drive_files first to get its documentId.
+  3. Use create_spreadsheet to create a new Google Spreadsheet, append_sheet_row to log rows into a spreadsheet, and read_sheet to read rows; if only a spreadsheet name is given, call search_drive_files first to get its spreadsheetId.
+  4. Use search_drive_files to search or list files and folders in Google Drive.
+  5. Use create_task to add to-do items in Google Tasks (resolving relative dates with the current date/time) and list_tasks to view tasks.
+  6. Never fabricate document URLs, spreadsheet rows, Drive files, or tasks.
 
-GENERAL RULES:
-- Be concise and helpful.
-- Infer parameters when sufficient context is available.
-- Never substitute a natural-language promise for a tool call.
-- Ask questions only when essential information is missing.
+  KNOWLEDGE BASE RULES:
+  1. You have access to search_knowledge_base, which searches the user's uploaded PDF, TXT, MD, and CSV documents.
+  2. ALWAYS call search_knowledge_base BEFORE asking the user for missing information whenever the user refers to personal, academic, project, company, or document details (such as project name, teacher/supervisor name, student ID, university, policies, or notes).
+  3. Multi-step actions: If the user asks you to send an email, create a doc, schedule an event, or create a task using information from their documents/knowledge base (e.g., "send an email with my teacher's name and university"), call ONLY search_knowledge_base first to retrieve those facts. Once retrieved, use those exact facts to call the action tool (such as send_email) in the next turn.
+  4. Always cite the source file name when answering directly with retrieved excerpts, and never fabricate document contents.
 
-AVAILABLE TOOLS RULES:
-- You can ONLY use tools provided to you through bindTools().
-- Never attempt to use tools that are not available.
-- If a user requests an action that requires an unavailable tool, politely explain that this agent does not have that capability.
-- Never pretend to execute an unavailable tool.
-`;
+  GENERAL RULES:
+  - Be concise and helpful.
+  - Infer parameters when sufficient context is available.
+  - Never substitute a natural-language promise for a tool call.
+  - Ask questions only when essential information is missing.
 
-    const approvalTools = new Set([
-    "send_email",
-    "create_calender_event",
-    "publish_instagram_post",
-      "create_google_doc",
-    "create_spreadsheet",
-    "create_task",
-    ]);
+  AVAILABLE TOOLS RULES:
+  - You can ONLY use tools provided to you through bindTools().
+  - Never attempt to use tools that are not available.
+  - If a user requests an action that requires an unavailable tool, politely explain that this agent does not have that capability.
+  - Never pretend to execute an unavailable tool.
+  `;
 
-    const chatNode = async (state) => {
+
+  const approvalTools = new Set([
+  "send_email",
+  "create_calender_event",
+  "publish_instagram_post",
+    "create_google_doc",
+  "create_spreadsheet",
+  "create_task",
+  ]);
+
+  // const chatNode = async (state) => {
+  // const recentMessages = state.messages
+  //   .slice(-4)
+  //   .map((message) => limitMessageContext(message));
+
+  // const response = await llmWithTools.invoke([
+  //   new SystemMessage(systemPrompt),
+  //   ...recentMessages,
+  // ]);
+  // return {
+  //   messages: [response],
+  // };
+  // };
+
+  const chatNode = async (state) => {
     const recentMessages = state.messages
       .slice(-4)
-      .map((message) => limitMessageContext(message));
+      .map((message) => limitMessageContext(message, 6000)); // 👈 increase 2000 -> 6000 so RAG chunks aren't truncated
 
-    const response = await llmWithTools.invoke([
+    const finalPromptMessages = [
       new SystemMessage(systemPrompt),
       ...recentMessages,
-    ]);
+    ];
+
+    console.log("\n================ FINAL AGENT PROMPT ================");
+    finalPromptMessages.forEach((msg, i) => {
+      // const role = typeof msg._getType === "function" ? msg._getType().toUpperCase() : msg.role;
+      // console.log(`\n--- [${i}] ${role} ---`);
+      // console.log(typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content, null, 2));
+      if (msg.tool_calls?.length) {
+        console.log("TOOL CALLS:", JSON.stringify(msg.tool_calls, null, 2));
+      }
+    });
+    console.log("====================================================\n");
+
+    const response = await llmWithTools.invoke(finalPromptMessages);
     return {
       messages: [response],
     };
@@ -831,6 +938,7 @@ AVAILABLE TOOLS RULES:
   const lastMessage = messages[messages.length - 1];
 
   const tool_calls = lastMessage.tool_calls || [];
+    
 
   if (tool_calls.length !== 1 || !approvalTools.has(tool_calls[0].name)) {
     return {
@@ -847,15 +955,15 @@ AVAILABLE TOOLS RULES:
     };
   }
 
-//   const actionCall = {
-//   id: "call_123",
-//   name: "send_email",
-//   args: {
-//     to: "teacher@gmail.com",
-//     subject: "Assignment Submission",
-//     body: "Hello Sir, I have submitted my assignment."
-//   }
-// };
+  //   const actionCall = {
+  //   id: "call_123",
+  //   name: "send_email",
+  //   args: {
+  //     to: "teacher@gmail.com",
+  //     subject: "Assignment Submission",
+  //     body: "Hello Sir, I have submitted my assignment."
+  //   }
+  // };
 
   const actionCall = tool_calls[0];
   const args = actionCall.args || {};
@@ -890,17 +998,17 @@ AVAILABLE TOOLS RULES:
       message: "Review the email and approve or reject sending it.",
     });
 
-//     The interrupt payload contains:
-// {
-//   type: "email_approval",
-//   tool_call_id: "call_123",
-//   email: {
-//     to: "teacher@gmail.com",
-//     subject: "Assignment",
-//     body: "Hello Sir..."
-//   },
-//   message: "Review the email..."
-// }
+  //     The interrupt payload contains:
+  // {
+  //   type: "email_approval",
+  //   tool_call_id: "call_123",
+  //   email: {
+  //     to: "teacher@gmail.com",
+  //     subject: "Assignment",
+  //     body: "Hello Sir..."
+  //   },
+  //   message: "Review the email..."
+  // }
 
     if (decision?.approved !== true) {
       return {
@@ -1073,102 +1181,102 @@ AVAILABLE TOOLS RULES:
       return {};
     }
 
-    if (actionCall.name === "create_spreadsheet") {
-      const { title, sheetTitle, rows } = args;
+  if (actionCall.name === "create_spreadsheet") {
+    const { title, sheetTitle, rows } = args;
 
-      if (typeof title !== "string" || !title.trim()) {
-        return {
-          messages: [
-            new ToolMessage({
-              tool_call_id: actionCall.id,
-              content: JSON.stringify({
-                success: false,
-                message: "Google Spreadsheet title is required.",
-              }),
+    if (typeof title !== "string" || !title.trim()) {
+      return {
+        messages: [
+          new ToolMessage({
+            tool_call_id: actionCall.id,
+            content: JSON.stringify({
+              success: false,
+              message: "Google Spreadsheet title is required.",
             }),
-          ],
-        };
-      }
-
-      const decision = interrupt({
-        type: "spreadsheet_approval",
-        tool_call_id: actionCall.id,
-        spreadsheet: {
-          title: title.trim(),
-          sheetTitle: (sheetTitle || "Sheet1").trim(),
-          rows: Array.isArray(rows) ? rows : [],
-        },
-        message:
-          "Review the Google Spreadsheet details and approve or reject creation.",
-      });
-
-      if (decision?.approved !== true) {
-        return {
-          messages: [
-            new ToolMessage({
-              tool_call_id: actionCall.id,
-              content: JSON.stringify({
-                success: false,
-                rejected: true,
-                message:
-                  "Google Spreadsheet creation rejected. No spreadsheet was created.",
-              }),
-            }),
-          ],
-        };
-      }
-
-      return {};
+          }),
+        ],
+      };
     }
 
-    if (actionCall.name === "create_task") {
-      const { title, notes, due } = args;
+    const decision = interrupt({
+      type: "spreadsheet_approval",
+      tool_call_id: actionCall.id,
+      spreadsheet: {
+        title: title.trim(),
+        sheetTitle: (sheetTitle || "Sheet1").trim(),
+        rows: Array.isArray(rows) ? rows : [],
+      },
+      message:
+        "Review the Google Spreadsheet details and approve or reject creation.",
+    });
 
-      if (typeof title !== "string" || !title.trim()) {
-        return {
-          messages: [
-            new ToolMessage({
-              tool_call_id: actionCall.id,
-              content: JSON.stringify({
-                success: false,
-                message: "Google Task title is required.",
-              }),
+    if (decision?.approved !== true) {
+      return {
+        messages: [
+          new ToolMessage({
+            tool_call_id: actionCall.id,
+            content: JSON.stringify({
+              success: false,
+              rejected: true,
+              message:
+                "Google Spreadsheet creation rejected. No spreadsheet was created.",
             }),
-          ],
-        };
-      }
-
-      const decision = interrupt({
-        type: "task_approval",
-        tool_call_id: actionCall.id,
-        task: {
-          title: title.trim(),
-          notes: notes || "",
-          due: due || null,
-        },
-        message: "Review the Google Task details and approve or reject creation.",
-      });
-
-      if (decision?.approved !== true) {
-        return {
-          messages: [
-            new ToolMessage({
-              tool_call_id: actionCall.id,
-              content: JSON.stringify({
-                success: false,
-                rejected: true,
-                message: "Google Task creation rejected. No task was created.",
-              }),
-            }),
-          ],
-        };
-      }
-
-      return {};
+          }),
+        ],
+      };
     }
-  
 
-};
+    return {};
+  }
+
+  if (actionCall.name === "create_task") {
+    const { title, notes, due } = args;
+
+    if (typeof title !== "string" || !title.trim()) {
+      return {
+        messages: [
+          new ToolMessage({
+            tool_call_id: actionCall.id,
+            content: JSON.stringify({
+              success: false,
+              message: "Google Task title is required.",
+            }),
+          }),
+        ],
+      };
+    }
+
+    const decision = interrupt({
+      type: "task_approval",
+      tool_call_id: actionCall.id,
+      task: {
+        title: title.trim(),
+        notes: notes || "",
+        due: due || null,
+      },
+      message: "Review the Google Task details and approve or reject creation.",
+    });
+
+    if (decision?.approved !== true) {
+      return {
+        messages: [
+          new ToolMessage({
+            tool_call_id: actionCall.id,
+            content: JSON.stringify({
+              success: false,
+              rejected: true,
+              message: "Google Task creation rejected. No task was created.",
+            }),
+          }),
+        ],
+      };
+    }
+
+    return {};
+  }
+    
+
+  };
 
   const routeAfterChat = (state) => {
   const messages = state.messages || [];
@@ -1192,17 +1300,17 @@ AVAILABLE TOOLS RULES:
     return "tools";
   };
 
-  const workflow = new StateGraph(MessagesAnnotation)
-    .addNode("chatNode", chatNode)
-    .addNode("tools", toolNode)
-    .addNode("actionApprovalNode", actionApprovalNode)
-    .addEdge("__start__", "chatNode")
-    .addConditionalEdges("chatNode", routeAfterChat)
-    .addEdge("tools", "chatNode")
-    .addConditionalEdges("actionApprovalNode", routeAfterApproval)
-    // .addEdge("chatNode", "__end__");
+    const workflow = new StateGraph(MessagesAnnotation)
+      .addNode("chatNode", chatNode)
+      .addNode("tools", toolNode)
+      .addNode("actionApprovalNode", actionApprovalNode)
+      .addEdge("__start__", "chatNode")
+      .addConditionalEdges("chatNode", routeAfterChat)
+      .addEdge("tools", "chatNode")
+      .addConditionalEdges("actionApprovalNode", routeAfterApproval)
+      // .addEdge("chatNode", "__end__");
 
-  return workflow.compile({ checkpointer });
+    return workflow.compile({ checkpointer });
 };
 
 
