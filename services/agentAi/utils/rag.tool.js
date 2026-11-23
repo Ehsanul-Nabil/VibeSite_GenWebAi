@@ -63,6 +63,20 @@ export const searchKnowledgeBase = async ({ query, userId, agentId }) => {
     return "No relevant documents found in the user's knowledge base.";
   }
 
+  console.error(
+    "\n📦 [MCP RAG] Retrieved Chunks:",
+    JSON.stringify(
+      mergedResults.map((r, i) => ({
+        source: i + 1,
+        fileName: r.fileName,
+        score: r.score ?? "header-chunk",
+        preview: r.content?.slice(0, 150),
+      })),
+      null,
+      2
+    )
+  );
+
   return mergedResults
     .map((r, i) => `[Source ${i + 1}: ${r.fileName}]\n${r.content}`)
     .join("\n\n---\n\n");
