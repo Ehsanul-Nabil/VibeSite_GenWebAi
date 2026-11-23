@@ -629,49 +629,7 @@ Requirements:
   }
 );
 
-// //Search_knowledge_base -> RAG
-// server.registerTool(
-//   "search_knowledge_base",
-//   {
-//     description:
-//       "Search the user's uploaded PDF, TXT, MD, or CSV documents in their private knowledge base for specific facts, policies, data, or instructions.",
-//     inputSchema: z.object({
-//       authToken: z.string().min(1),
-//       query: z.string().trim().min(1),
-//       agentId: z.string().optional(),
-//     }),
-//   },
-//   async ({ authToken, query, agentId }) => {
-//     try {
-//       const userId = verifyAuthToken(authToken);
-//       await connectDb();
-//       const context = await searchKnowledgeBase({
-//         query,
-//         userId,
-//         agentId: agentId || "global",
-//       });
 
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: context,
-//           },
-//         ],
-//       };
-//     } catch (error) {
-//       console.error(error);
-//       return {
-//         content: [
-//           {
-//             type: "text",
-//             text: `knowledge base search failed: ${error.message}`,
-//           },
-//         ],
-//       };
-//     }
-//   }
-// );
 
 //Search_knowledge_base -> RAG
 server.registerTool(
@@ -769,7 +727,7 @@ IMPORTANT:
       const contentType = imageResponse.headers.get("content-type");
 
       const imageAnalyzer = new ChatGoogleGenerativeAI({
-        model: "gemini-3.5-flash-lite",
+        model: process.env.GEMINI_MODEL,
         temperature: 0,
         maxRetries: 2,
         apiKey: process.env.GOOGLE_API_KEY,

@@ -24,20 +24,6 @@
 //     }
 //   }, []);
 
-//   // const addAgent = async ({ name, knowledgeBase, instructions, tools }) => {
-//   //   const { data } = await api.post("/api/agent", {
-//   //     name,
-//   //     knowledgeBase,
-//   //     instructions,
-//   //     tools,
-//   //   });
-//   //   const created = data?.agent || data;
-//   //   if (created?._id) {
-//   //     setAgents((prev) => [created, ...prev]);
-//   //   }
-//   //   return data;
-//   // };
-
 //   const addAgent = async ({
 //     name,
 //     knowledgeBase,
@@ -55,6 +41,25 @@
 //     const created = data?.agent || data;
 //     if (created?._id) {
 //       setAgents((prev) => [created, ...prev]);
+//     }
+//     return data;
+//   };
+
+//   const getAgentById = async (id) => {
+//     try {
+//       const { data } = await api.get(`/api/agent/${id}`);
+//       return data;
+//     } catch (error) {
+//       console.error("Failed to get agent:", error);
+//       return null;
+//     }
+//   };
+
+//   const removeAgent = async (id) => {
+//     const { data } = await api.delete(`/api/agent/${id}`);
+//     setAgents((prev) => prev.filter((a) => a?._id !== id));
+//     if (selectedAgent === id) {
+//       setSelectedAgent("");
 //     }
 //     return data;
 //   };
@@ -89,32 +94,11 @@
 //     return data;
 //   };
 
+//   // ==================== Chat & History APIs ====================
 
-
-//   const getAgentById = async (id) => {
+//   const sendChat = async (message, threadId) => {
 //     try {
-//       const { data } = await api.get(`/api/agent/${id}`);
-//       return data;
-//     } catch (error) {
-//       console.error("Failed to get agent:", error);
-//       return null;
-//     }
-//   };
-
-//   const removeAgent = async (id) => {
-//     const { data } = await api.delete(`/api/agent/${id}`);
-//     setAgents((prev) => prev.filter((a) => a?._id !== id));
-//     if (selectedAgent === id) {
-//       setSelectedAgent("");
-//     }
-//     return data;
-//   };
-
-//   // ==================== Chat APIs ====================
-
-//   const sendChat = async (message) => {
-//     try {
-//       const { data } = await api.post("/api/chat", { message });
+//       const { data } = await api.post("/api/chat", { message, threadId });
 //       return data;
 //     } catch (error) {
 //       console.error("Chat error:", error);
@@ -122,9 +106,13 @@
 //     }
 //   };
 
-//   const sendAgentChat = async (message, agent) => {
+//   const sendAgentChat = async (message, agent, threadId) => {
 //     try {
-//       const { data } = await api.post("/api/chat/agent", { message, agent });
+//       const { data } = await api.post("/api/chat/agent", {
+//         message,
+//         agent,
+//         threadId,
+//       });
 //       return data;
 //     } catch (error) {
 //       console.error("Agent chat error:", error);
@@ -132,11 +120,12 @@
 //     }
 //   };
 
-//   const resumeAgent = async ({ approved, agent }) => {
+//   const resumeAgent = async ({ approved, agent, threadId }) => {
 //     try {
 //       const { data } = await api.post("/api/chat/agent/resume", {
 //         agent,
 //         approved,
+//         threadId,
 //       });
 //       return data;
 //     } catch (error) {
@@ -144,6 +133,40 @@
 //       return error;
 //     }
 //   };
+
+//   const fetchChatHistory = useCallback(async (agentId = "global") => {
+//     try {
+//       const { data } = await api.get("/api/chat/history", {
+//         params: { agentId },
+//       });
+//       return data?.sessions || [];
+//     } catch (error) {
+//       console.error("fetchChatHistory error:", error);
+//       return [];
+//     }
+//   }, []);
+
+//   const fetchChatSession = useCallback(async (threadId) => {
+//     try {
+//       const { data } = await api.get(
+//         `/api/chat/session/${encodeURIComponent(threadId)}`
+//       );
+//       return data?.session || null;
+//     } catch (error) {
+//       console.error("fetchChatSession error:", error);
+//       return null;
+//     }
+//   }, []);
+
+//   const deleteChatSession = useCallback(async (threadId) => {
+//     try {
+//       await api.delete(`/api/chat/session/${encodeURIComponent(threadId)}`);
+//       return true;
+//     } catch (error) {
+//       console.error("deleteChatSession error:", error);
+//       return false;
+//     }
+//   }, []);
 
 //   // ==================== Integration APIs ====================
 
@@ -197,8 +220,6 @@
 //     }
 //   };
 
-  
-
 //   return (
 //     <AgentContext.Provider
 //       value={{
@@ -214,6 +235,9 @@
 //         sendChat,
 //         sendAgentChat,
 //         resumeAgent,
+//         fetchChatHistory,
+//         fetchChatSession,
+//         deleteChatSession,
 //         connectGoogle,
 //         connectInstagram,
 //         disconnectGoogle,
@@ -236,6 +260,8 @@
 //   }
 //   return context;
 // };
+
+
 
 import React, { createContext, useCallback, useContext, useState } from "react";
 import api from "../api/api";
@@ -335,9 +361,13 @@ export const AgentProvider = ({ children }) => {
 
   // ==================== Chat & History APIs ====================
 
-  const sendChat = async (message, threadId) => {
+  const sendChat = async (message, threadId, hasKnowledgeDocs = false) => {
     try {
-      const { data } = await api.post("/api/chat", { message, threadId });
+      const { data } = await api.post("/api/chat", {
+        message,
+        threadId,
+        hasKnowledgeDocs,
+      });
       return data;
     } catch (error) {
       console.error("Chat error:", error);
@@ -345,12 +375,18 @@ export const AgentProvider = ({ children }) => {
     }
   };
 
-  const sendAgentChat = async (message, agent, threadId) => {
+  const sendAgentChat = async (
+    message,
+    agent,
+    threadId,
+    hasKnowledgeDocs = false
+  ) => {
     try {
       const { data } = await api.post("/api/chat/agent", {
         message,
         agent,
         threadId,
+        hasKnowledgeDocs,
       });
       return data;
     } catch (error) {
@@ -359,12 +395,18 @@ export const AgentProvider = ({ children }) => {
     }
   };
 
-  const resumeAgent = async ({ approved, agent, threadId }) => {
+  const resumeAgent = async ({
+    approved,
+    agent,
+    threadId,
+    hasKnowledgeDocs = false,
+  }) => {
     try {
       const { data } = await api.post("/api/chat/agent/resume", {
         agent,
         approved,
         threadId,
+        hasKnowledgeDocs,
       });
       return data;
     } catch (error) {

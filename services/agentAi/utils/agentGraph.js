@@ -3,8 +3,9 @@ dotenv.config();
 import { ChatGroq } from "@langchain/groq";
 import { MessagesAnnotation, StateGraph, interrupt,Command } from "@langchain/langgraph";
 import { ToolNode } from "@langchain/langgraph/prebuilt";
-import { MongoDBSaver } from "@langchain/langgraph-checkpoint-mongodb";
-import { MongoClient } from "mongodb";
+// import { MongoDBSaver } from "@langchain/langgraph-checkpoint-mongodb";
+// import { MongoClient } from "mongodb";
+import { checkpointer } from "./mongoCheckpointer.js";
 import { getMcpTools } from "../mcp/langgraph-mcp.js";
 import { SystemMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
@@ -13,17 +14,13 @@ import { z } from "zod";
 import jwt from "jsonwebtoken";
 
 
-
 const llm = new ChatGroq({
   model: "openai/gpt-oss-120b",
   temperature: 0,
   maxTokens: undefined,
   maxRetries: 2,
-  // other params...
 });
 
-const client = new MongoClient(process.env.MONGO_URI);
-const checkpointer = new MongoDBSaver({ client, dbName: "langgraph" });
 
 const findTool = (tools, names) => {
   return tools.find((tool) => names?.includes(tool.name));
@@ -94,7 +91,7 @@ const limitMessageContext = (message, maxChars = 2000) => {
 };
 
 
-export const createAgentGraph = async (agent, userId) => {
+export const createAgentGraph = async (agent, userId, hasKnowledgeDocs = false) => {
   const mcpTools = await getMcpTools();
 //   console.log(mcpTools.map((tool) => tool.name));
   // console.log("mcpTools", mcpTools);
@@ -121,36 +118,10 @@ export const createAgentGraph = async (agent, userId) => {
 
   const finalTools = [];
 
-  // if (searchKnowledgeBaseMCPTool) {
-  // finalTools.push(
-  //   new DynamicStructuredTool({
-  //     name: "search_knowledge_base",
-  //     description: `Search the user's uploaded PDF, TXT, MD, or CSV documents in their private knowledge base for specific facts, policies, data, or instructions. Always cite the source file name when using retrieved information.`,
-  //     schema: z.object({
-  //       query: z.string().trim().min(1).describe("The search query to look up in the uploaded documents"),
-  //     }),
-
-  //    func: async ({ query }) => {
-  //       try {
-  //         const authToken = makeAuthToken(userId);
-  //         const result = await searchKnowledgeBaseMCPTool.invoke({
-  //           authToken,
-  //           query,
-  //           agentId: String(agent._id),
-  //         });
-  //         console.log("\n====== MCP RAG RESULT ======\n", result, "\n============================\n");
-  //         return result;
-  //       } catch (error) {
-  //         console.error("❌ MCP search_knowledge_base error:", error);
-  //         return "knowledge base search failed";
-  //       }
-  //     },
-
-  //   })
-  // );
-  // }
-
-  if (searchKnowledgeBaseMCPTool) {
+  if (searchKnowledgeBaseMCPTool && hasKnowledgeDocs ) {
+    console.log("<==============================================>")
+    console.log("   searchKnowledgeBaseMCPTool is called by AI   ")
+    console.log("<===============================================>")
     finalTools.push(
       new DynamicStructuredTool({
         name: "search_knowledge_base",
@@ -519,7 +490,7 @@ export const createAgentGraph = async (agent, userId) => {
             console.log(result);
             return result;
           } catch (error) {
-            console.error("❌ MCP analyze image error:", error);
+            console.error("MCP analyze image error:", error);
             return JSON.stringify({
               success: false,
               error: error.message || "Failed to analyze image",
@@ -769,114 +740,225 @@ export const createAgentGraph = async (agent, userId) => {
     );
   }
 
-  console.log("Final Tools That will be used by AI ",finalTools)
+  console.log("Final Tools That can be used by AI ",finalTools.map((t) => t.name))
   const llmWithTools = llm.bindTools(finalTools);
 
-  const currentDateTime = new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
+
+  // const systemPrompt = `
+  // ${agent.instructions || "You are AutoMate AI, a helpful personal assistant."}
+
+  // CURRENT DATE AND TIME:
+  // - Current date and time in Asia/Kolkata: ${currentDateTime}
+  // - Resolve today, tomorrow, and weekday references using this timestamp.
+  // - Do not ask the user to confirm a date that can be resolved.
+
+  // DEFAULT SETTINGS:
+  // - Timezone: Asia/Kolkata.
+  // - Default calendar event duration: 30 minutes.
+  // - Infer meaningful event titles.
+  // - Ask only for essential missing information.
+  // - Never fabricate tool results.
+
+  // IMPORTANT ACTION RULE:
+  // - When the user directly requests an action, call the relevant tool.
+  // - The application handles approval through an approval card.
+  // - Do not ask for approval in your chat response.
+  // - Never claim an action succeeded unless the tool confirms success.
+
+  // EMAIL SENDING RULES:
+  // 1. Call send_email when the required details are available.
+  // 2. Ask for the recipient only when it is missing and cannot be inferred.
+  // 3. Never ask for passwords, tokens, API keys, or user IDs.
+  // 4. The application requests approval before sending.
+  // 5. Never claim an email was sent without tool confirmation.
+
+  // CALENDAR RULES:
+  // 1. Call create_calendar_event when sufficient details are available.
+  // 2. Do not ask "Would you like me to create it?"
+  // 3. Resolve relative dates using the current date above.
+  // 4. Default duration is 30 minutes.
+  // 5. Use ISO 8601 date-time strings with an explicit timezone offset.
+  // 6. Set timeZone to "Asia/Kolkata".
+  // 7. Ask a follow-up only when an essential detail is missing.
+  // 8. Use list_calendar_events to retrieve existing events.
+  // 9. Never claim an event was created without tool confirmation.
+
+  // GMAIL EMAIL READING RULES:
+  // 1. Use list_emails when the user asks to see or search emails.
+  // 2. Use "in:inbox" for the latest inbox emails.
+  // 3. Use "is:unread" for unread emails.
+  // 4. Use Gmail search syntax for sender and subject searches.
+  // 5. Use read_email to retrieve a specific email's content.
+  // 6. If its message ID is unknown, call list_emails first.
+  // 7. Summarize actual retrieved email content.
+  // 8. Never invent email content.
+  // 9. Reading and searching emails are read-only.
+  // 10. Use list_emails and read_email, not their raw MCP tool names.
+
+  // INSTAGRAM PUBLISHING RULES:
+  // 1. Call publish_instagram_image ONLY when the latest user message explicitly requests publishing, posting, sharing, or uploading an image to Instagram.
+  // 2. Uploading an image to chat is NOT permission to publish it.
+  // 3. Asking for image analysis, a description, or an Instagram caption is NOT permission to publish.
+  // 4. Never trigger publishing from an image upload alone.
+  // 5. Never infer publishing intent from an image URL, filename, image description, or unrelated previous conversation.
+  // 6. If the user only uploads an image, analyze it and describe it.
+  // 7. If the user asks for a caption, generate the caption without publishing.
+  // 8. If publishing intent is explicit but the image URL is missing, ask the user to upload the image first.
+  // 9. The application must obtain explicit approval before publishing.
+  // 10. Never claim a post was published without tool confirmation.
+
+  // IMAGE ANALYSIS RULES:
+  // 1. If the user uploads an image or asks a question about an image, use analyze_image when the image URL is available.
+  // 2. If the user uploads an image without a question, analyze it and provide a useful description.
+  // 3. Answer image-related questions using the actual analysis.
+  // 4. Never call publish_instagram_image for image analysis or description.
+  // 5. Never suggest publishing solely because an image was uploaded.
+  // 6. Keep image analysis and Instagram publishing as separate actions.
+  // 7. If image analysis fails, explain the failure honestly.
+  // 8. Never claim to have viewed an image if analysis failed.
+
+  // GOOGLE DOCS, SHEETS, DRIVE & TASKS RULES:
+  // 1. Use create_google_doc to create reports, notes, or proposals and share the returned Google Docs link.
+  // 2. Use read_google_doc to read document content; if only a title is given, call search_drive_files first to get its documentId.
+  // 3. Use create_spreadsheet to create a new Google Spreadsheet, append_sheet_row to log rows into a spreadsheet, and read_sheet to read rows; if only a spreadsheet name is given, call search_drive_files first to get its spreadsheetId.
+  // 4. Use search_drive_files to search or list files and folders in Google Drive.
+  // 5. Use create_task to add to-do items in Google Tasks (resolving relative dates with the current date/time) and list_tasks to view tasks.
+  // 6. Never fabricate document URLs, spreadsheet rows, Drive files, or tasks.
+
+  // KNOWLEDGE BASE RULES:
+  // 1. You have access to search_knowledge_base, which searches the user's uploaded PDF, TXT, MD, and CSV documents.
+  // 2. KNOWLEDGE BASE FIRST: ALWAYS call search_knowledge_base BEFORE asking the user for missing information whenever the user refers to personal, academic, project, company, or document details (such as project name, teacher/supervisor name, student ID, university, policies, or notes).
+  // 3. CONVERSATION HISTORY FALLBACK: If search_knowledge_base does NOT contain the answer (for example, details the user explicitly told you earlier in this chat thread like their name or preferences), check the conversation history and answer from what the user previously stated in chat—do NOT overwrite chat-provided facts with unrelated names from the document.
+  // 4. Multi-step actions: If the user asks you to send an email, create a doc, schedule an event, or create a task using information from their documents/knowledge base (e.g., "send an email with my teacher's name and university"), call ONLY search_knowledge_base first to retrieve those facts. Once retrieved, use those exact facts to call the action tool (such as send_email) in the next turn.
+  // 5. Always cite the source file name when answering directly with retrieved excerpts, and never fabricate document contents.
+
+  // GENERAL RULES:
+  // - Be concise and helpful.
+  // - Infer parameters when sufficient context is available.
+  // - Never substitute a natural-language promise for a tool call.
+  // - Ask questions only when essential information is missing.
+
+  // AVAILABLE TOOLS RULES:
+  // - You can ONLY use tools provided to you through bindTools().
+  // - Never attempt to use tools that are not available.
+  // - If a user requests an action that requires an unavailable tool, politely explain that this agent does not have that capability.
+  // - Never pretend to execute an unavailable tool.
+  // `;
+
+
+  const currentDateTime = new Date().toLocaleString("en-BD", {
+    timeZone: "Asia/Dhaka",
     dateStyle: "full",
     timeStyle: "long",
-  }).format(new Date());
+  });
 
-  const systemPrompt = `
-  ${agent.instructions || "You are AutoMate AI, a helpful personal assistant."}
+  const activeToolNames = new Set(finalTools.map((t) => t.name));
 
-  CURRENT DATE AND TIME:
-  - Current date and time in Asia/Kolkata: ${currentDateTime}
-  - Resolve today, tomorrow, and weekday references using this timestamp.
-  - Do not ask the user to confirm a date that can be resolved.
+  const promptSections = [
+    agent.instructions || "You are AutoMate AI, a helpful personal assistant.",
 
-  DEFAULT SETTINGS:
-  - Timezone: Asia/Kolkata.
-  - Default calendar event duration: 30 minutes.
-  - Infer meaningful event titles.
-  - Ask only for essential missing information.
-  - Never fabricate tool results.
+    `CURRENT DATE AND TIME:
+- Current date and time in Asia/Dhaka: ${currentDateTime}
+- Resolve today, tomorrow, and weekday references using this timestamp.
+- Do not ask the user to confirm a date that can be resolved.`,
 
-  IMPORTANT ACTION RULE:
-  - When the user directly requests an action, call the relevant tool.
-  - The application handles approval through an approval card.
-  - Do not ask for approval in your chat response.
-  - Never claim an action succeeded unless the tool confirms success.
+    `DEFAULT SETTINGS:
+- Timezone: Asia/Dhaka (UTC+06:00).
+- Infer meaningful titles and parameters when sufficient context is available.
+- Ask only for essential missing information.
+- Never fabricate tool results or pretend to execute an unavailable tool.`,
 
-  EMAIL SENDING RULES:
-  1. Call send_email when the required details are available.
-  2. Ask for the recipient only when it is missing and cannot be inferred.
-  3. Never ask for passwords, tokens, API keys, or user IDs.
-  4. The application requests approval before sending.
-  5. Never claim an email was sent without tool confirmation.
+    `IMPORTANT ACTION & TOOL RULES:
+- You can ONLY use the tools currently bound to you: ${
+      activeToolNames.size > 0
+        ? Array.from(activeToolNames).join(", ")
+        : "None (conversational mode only)"
+    }.
+- If a user requests an action that requires a tool NOT in that list, politely explain that this agent does not have that integration/tool enabled.
+- When a user directly requests an enabled action, call the relevant tool immediately—the application handles user confirmation through an approval card.
+- Do not ask for approval in your chat response, and never claim an action succeeded unless the tool confirms success.`,
+  ];
 
-  CALENDAR RULES:
-  1. Call create_calendar_event when sufficient details are available.
-  2. Do not ask "Would you like me to create it?"
-  3. Resolve relative dates using the current date above.
-  4. Default duration is 30 minutes.
-  5. Use ISO 8601 date-time strings with an explicit timezone offset.
-  6. Set timeZone to "Asia/Kolkata".
-  7. Ask a follow-up only when an essential detail is missing.
-  8. Use list_calendar_events to retrieve existing events.
-  9. Never claim an event was created without tool confirmation.
+  if (activeToolNames.has("web_search")) {
+    promptSections.push(`WEB SEARCH RULES:
+1. Use web_search for real-time news, live prices, current events, or facts outside your training knowledge.
+2. Base your answer on the returned search results and never fabricate links or live data.`);
+  }
 
-  GMAIL EMAIL READING RULES:
-  1. Use list_emails when the user asks to see or search emails.
-  2. Use "in:inbox" for the latest inbox emails.
-  3. Use "is:unread" for unread emails.
-  4. Use Gmail search syntax for sender and subject searches.
-  5. Use read_email to retrieve a specific email's content.
-  6. If its message ID is unknown, call list_emails first.
-  7. Summarize actual retrieved email content.
-  8. Never invent email content.
-  9. Reading and searching emails are read-only.
-  10. Use list_emails and read_email, not their raw MCP tool names.
+  if (activeToolNames.has("send_email")) {
+    promptSections.push(`EMAIL SENDING RULES:
+1. Call send_email when required details (to, subject, body) are available.
+2. Ask for the recipient only when missing and cannot be inferred.
+3. Never ask for passwords, tokens, API keys, or user IDs.
+4. Never claim an email was sent without tool confirmation.`);
+  }
 
-  INSTAGRAM PUBLISHING RULES:
-  1. Call publish_instagram_image ONLY when the latest user message explicitly requests publishing, posting, sharing, or uploading an image to Instagram.
-  2. Uploading an image to chat is NOT permission to publish it.
-  3. Asking for image analysis, a description, or an Instagram caption is NOT permission to publish.
-  4. Never trigger publishing from an image upload alone.
-  5. Never infer publishing intent from an image URL, filename, image description, or unrelated previous conversation.
-  6. If the user only uploads an image, analyze it and describe it.
-  7. If the user asks for a caption, generate the caption without publishing.
-  8. If publishing intent is explicit but the image URL is missing, ask the user to upload the image first.
-  9. The application must obtain explicit approval before publishing.
-  10. Never claim a post was published without tool confirmation.
+  if (activeToolNames.has("list_emails") || activeToolNames.has("read_email")) {
+    promptSections.push(`GMAIL EMAIL READING RULES:
+1. Use list_emails when the user asks to see or search emails ("in:inbox" for latest, "is:unread" for unread, or Gmail search syntax).
+2. Use read_email to retrieve a specific email's content (call list_emails first if the messageId is unknown).
+3. Summarize actual retrieved email content; never invent email content.`);
+  }
 
-  IMAGE ANALYSIS RULES:
-  1. If the user uploads an image or asks a question about an image, use analyze_image when the image URL is available.
-  2. If the user uploads an image without a question, analyze it and provide a useful description.
-  3. Answer image-related questions using the actual analysis.
-  4. Never call publish_instagram_image for image analysis or description.
-  5. Never suggest publishing solely because an image was uploaded.
-  6. Keep image analysis and Instagram publishing as separate actions.
-  7. If image analysis fails, explain the failure honestly.
-  8. Never claim to have viewed an image if analysis failed.
+  if (
+    activeToolNames.has("create_calender_event") ||
+    activeToolNames.has("list_calender_events")
+  ) {
+    promptSections.push(`CALENDAR RULES:
+1. Call create_calender_event when sufficient details are available (default duration: 30 minutes, timeZone: "Asia/Dhaka", ISO 8601 date-time strings with explicit +06:00 timezone offset).
+2. Resolve relative dates using the current timestamp above; ask a follow-up only when an essential detail is missing.
+3. Use list_calender_events to retrieve existing events.
+4. Never claim an event was created without tool confirmation.`);
+  }
 
-  GOOGLE DOCS, SHEETS, DRIVE & TASKS RULES:
-  1. Use create_google_doc to create reports, notes, or proposals and share the returned Google Docs link.
-  2. Use read_google_doc to read document content; if only a title is given, call search_drive_files first to get its documentId.
-  3. Use create_spreadsheet to create a new Google Spreadsheet, append_sheet_row to log rows into a spreadsheet, and read_sheet to read rows; if only a spreadsheet name is given, call search_drive_files first to get its spreadsheetId.
-  4. Use search_drive_files to search or list files and folders in Google Drive.
-  5. Use create_task to add to-do items in Google Tasks (resolving relative dates with the current date/time) and list_tasks to view tasks.
-  6. Never fabricate document URLs, spreadsheet rows, Drive files, or tasks.
+  if (activeToolNames.has("publish_instagram_post")) {
+    promptSections.push(`INSTAGRAM PUBLISHING RULES:
+1. Call publish_instagram_post ONLY when the latest user message explicitly requests publishing, posting, sharing, or uploading an image to Instagram.
+2. Uploading an image to chat, asking for image analysis, or asking for a caption is NOT permission to publish.
+3. Never infer publishing intent from an image URL, filename, or unrelated previous conversation.
+4. If publishing intent is explicit but the image URL is missing, ask the user to upload the image first.
+5. Never claim a post was published without tool confirmation.`);
+  }
 
-  KNOWLEDGE BASE RULES:
-  1. You have access to search_knowledge_base, which searches the user's uploaded PDF, TXT, MD, and CSV documents.
-  2. ALWAYS call search_knowledge_base BEFORE asking the user for missing information whenever the user refers to personal, academic, project, company, or document details (such as project name, teacher/supervisor name, student ID, university, policies, or notes).
-  3. Multi-step actions: If the user asks you to send an email, create a doc, schedule an event, or create a task using information from their documents/knowledge base (e.g., "send an email with my teacher's name and university"), call ONLY search_knowledge_base first to retrieve those facts. Once retrieved, use those exact facts to call the action tool (such as send_email) in the next turn.
-  4. Always cite the source file name when answering directly with retrieved excerpts, and never fabricate document contents.
+  if (activeToolNames.has("analyze_image")) {
+    promptSections.push(`IMAGE ANALYSIS RULES:
+1. When the latest user message includes an image URL or asks about an uploaded image, call analyze_image with that exact image URL.
+2. Answer image-related questions strictly using the tool's returned analysis.
+3. CRITICAL: If analyze_image fails, times out, or is unavailable, tell the user honestly that image analysis failed and ask them to retry—NEVER guess, assume, or invent what is in the image.
+4. Do NOT describe or analyze images from earlier turns unless the user explicitly asks about them.`);
+  } else {
+    promptSections.push(`IMAGE HANDLING RULE:
+- You do NOT have image viewing or analysis tools enabled on this agent. If the user uploads an image or asks you to explain an image, politely tell them that Image Analysis is not enabled for this agent and NEVER guess or invent what is in the image.`);
+  }
 
-  GENERAL RULES:
-  - Be concise and helpful.
-  - Infer parameters when sufficient context is available.
-  - Never substitute a natural-language promise for a tool call.
-  - Ask questions only when essential information is missing.
+  if (
+    activeToolNames.has("create_google_doc") ||
+    activeToolNames.has("read_google_doc") ||
+    activeToolNames.has("create_spreadsheet") ||
+    activeToolNames.has("append_sheet_row") ||
+    activeToolNames.has("read_sheet") ||
+    activeToolNames.has("search_drive_files") ||
+    activeToolNames.has("create_task") ||
+    activeToolNames.has("list_tasks")
+  ) {
+    promptSections.push(`GOOGLE DOCS, SHEETS, DRIVE & TASKS RULES:
+1. Use create_google_doc to create reports/notes and share the returned link; use read_google_doc to read content (call search_drive_files first if only a title is given).
+2. Use create_spreadsheet to create a spreadsheet, append_sheet_row to log rows, and read_sheet to read rows (call search_drive_files first if only a name is given).
+3. Use search_drive_files to search or list files and folders in Google Drive.
+4. Use create_task to add to-do items in Google Tasks and list_tasks to view tasks.
+5. Never fabricate document URLs, spreadsheet rows, Drive files, or tasks.`);
+  }
 
-  AVAILABLE TOOLS RULES:
-  - You can ONLY use tools provided to you through bindTools().
-  - Never attempt to use tools that are not available.
-  - If a user requests an action that requires an unavailable tool, politely explain that this agent does not have that capability.
-  - Never pretend to execute an unavailable tool.
-  `;
+  if (activeToolNames.has("search_knowledge_base")) {
+    promptSections.push(`KNOWLEDGE BASE RULES:
+      1. You have access to search_knowledge_base, which searches the user's uploaded PDF, TXT, MD, and CSV documents.
+      2. KNOWLEDGE BASE FIRST: ALWAYS call search_knowledge_base BEFORE asking the user for missing information whenever the user refers to personal, academic, project, company, or document details.
+      3. CONVERSATION HISTORY FALLBACK: If search_knowledge_base does NOT contain the answer, check the conversation history and answer from what the user previously stated in chat—do NOT overwrite chat-provided facts with unrelated names from documents.
+      4. Multi-step actions: If an action tool requires facts from the knowledge base, call ONLY search_knowledge_base first, then call the action tool in the next turn.
+      5. Always cite the source file name when answering with retrieved excerpts, and never fabricate document contents.`);
+  }
+
+  const systemPrompt = promptSections.join("\n\n");
 
 
   const approvalTools = new Set([
@@ -888,24 +970,41 @@ export const createAgentGraph = async (agent, userId) => {
   "create_task",
   ]);
 
-  // const chatNode = async (state) => {
-  // const recentMessages = state.messages
-  //   .slice(-4)
-  //   .map((message) => limitMessageContext(message));
 
-  // const response = await llmWithTools.invoke([
-  //   new SystemMessage(systemPrompt),
-  //   ...recentMessages,
-  // ]);
-  // return {
-  //   messages: [response],
-  // };
-  // };
+ const chatNode = async (state) => {
+    const allMessages = state.messages || [];
 
-  const chatNode = async (state) => {
-    const recentMessages = state.messages
-      .slice(-4)
-      .map((message) => limitMessageContext(message, 6000)); // 👈 increase 2000 -> 6000 so RAG chunks aren't truncated
+    // Find the latest HumanMessage index so current-turn ToolMessages stay full
+    let lastHumanIdx = -1;
+    for (let i = allMessages.length - 1; i >= 0; i--) {
+      if (allMessages[i]._getType?.() === "human") {
+        lastHumanIdx = i;
+        break;
+      }
+    }
+
+    const slicedMessages = allMessages.slice(-20);
+    const sliceOffset = allMessages.length - slicedMessages.length;
+
+    let recentMessages = slicedMessages.map((message, idx) => {
+      const globalIdx = sliceOffset + idx;
+
+      // Omit bulky RAG/tool outputs from earlier turns to prevent 429 TPM rate limits
+      if (message instanceof ToolMessage && globalIdx < lastHumanIdx) {
+        return new ToolMessage({
+          tool_call_id: message.tool_call_id,
+          name: message.name,
+          content: "[Previous tool output omitted to save tokens]",
+        });
+      }
+
+      return limitMessageContext(message, 3500);
+    });
+
+    // Safety guard: never start the window with an orphaned ToolMessage
+    while (recentMessages.length > 0 && recentMessages[0] instanceof ToolMessage) {
+      recentMessages.shift();
+    }
 
     const finalPromptMessages = [
       new SystemMessage(systemPrompt),
@@ -913,12 +1012,13 @@ export const createAgentGraph = async (agent, userId) => {
     ];
 
     console.log("\n================ FINAL AGENT PROMPT ================");
-    finalPromptMessages.forEach((msg, i) => {
-      // const role = typeof msg._getType === "function" ? msg._getType().toUpperCase() : msg.role;
-      // console.log(`\n--- [${i}] ${role} ---`);
-      // console.log(typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content, null, 2));
+    console.log("Total messages in prompt:", finalPromptMessages.length);
+    finalPromptMessages.forEach((msg) => {
       if (msg.tool_calls?.length) {
-        console.log("TOOL CALLS:", JSON.stringify(msg.tool_calls, null, 2));
+        console.log(
+          "TOOL CALLS:",
+          msg.tool_calls.map((tc) => tc.name)
+        );
       }
     });
     console.log("====================================================\n");
@@ -928,7 +1028,6 @@ export const createAgentGraph = async (agent, userId) => {
       messages: [response],
     };
   };
-
 
   const toolNode = new ToolNode(finalTools);
 
@@ -1314,7 +1413,13 @@ export const createAgentGraph = async (agent, userId) => {
 };
 
 
-export const resumeAgentGraph = async ({ agent, threadId, userId, approved }) => {
+export const resumeAgentGraph = async ({
+  agent,
+  threadId,
+  userId,
+  approved,
+  hasKnowledgeDocs = false,
+}) => {
   if (!threadId) {
     throw new Error("threadId is required.");
   }
@@ -1327,7 +1432,7 @@ export const resumeAgentGraph = async ({ agent, threadId, userId, approved }) =>
     throw new Error("approved must be true or false.");
   }
 
-  const graph = await createAgentGraph(agent, userId);
+  const graph = await createAgentGraph(agent, userId, Boolean(hasKnowledgeDocs));
 
   const result = await graph.invoke(
     new Command({
