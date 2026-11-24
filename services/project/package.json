@@ -13,6 +13,9 @@
   "type": "module",
   "dependencies": {
     "@ai-sdk/openai": "^4.0.34",
+    "@langchain/core": "^1.5.0",
+    "@langchain/langgraph": "^1.7.5",
+    "@langchain/openai": "^1.8.5",
     "ai": "^7.0.56",
     "amqplib": "^2.2.0",
     "axios": "^1.20.0",

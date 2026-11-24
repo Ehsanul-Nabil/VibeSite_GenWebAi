@@ -1,434 +1,436 @@
-import {createOpenAI} from '@ai-sdk/openai'
-import { generateObject } from 'ai';
+import { ChatOpenAI } from "@langchain/openai";
+import { SystemMessage, HumanMessage } from "@langchain/core/messages";
+import { StateGraph, Annotation, START, END } from "@langchain/langgraph";
 import pMap from "p-map";
-import { FileCodeSchema, FilePlanSchema, RevisionResultSchema } from './aiSchemas.js';
-import { buildFileCodeSystem, FILE_PLAN_SYSTEM, REVISE_SYSTEM } from './prompts.js';
-import { el } from 'zod/v4/locales';
-import { normalizeContent } from './contentNormalizer.js';
-import { validateAndFixCode, validateRevisionContent } from './codeValidator.js';
+import { z } from "zod";
+import {
+  FileCodeSchema,
+  FilePlanSchema,
+  RevisionResultSchema,
+} from "./aiSchemas.js";
+import {
+  buildFileCodeSystem,
+  FILE_PLAN_SYSTEM,
+  REVISE_SYSTEM,
+} from "./prompts.js";
+import { normalizeContent } from "./contentNormalizer.js";
+import { validateAndFixCode, validateRevisionContent } from "./codeValidator.js";
 
-// --- OpenRouter Model Client Setup ---
+// --- 1. LangChain OpenRouter Client ---
 const MODEL = process.env.OPENROUTER_MODEL || "openrouter/free";
-const MAX_CONCURRENCY = parseInt(process.env.AI_MAX_CONCURRENCY || "6", 10)
+const MAX_CONCURRENCY = parseInt(process.env.AI_MAX_CONCURRENCY || "6", 10);
 
-const openrouter = createOpenAI({
+const llm = new ChatOpenAI({
+  model: MODEL,
+  apiKey: process.env.OPENROUTER_API_KEY,
+  configuration: {
     baseURL: "https://openrouter.ai/api/v1",
-    apiKey: process.env.OPENROUTER_API_KEY,
-})
+  },
+  maxRetries: 2,
+});
 
-const model = openrouter(MODEL);
+// Helper: Generate a single file using LangChain structured output
+async function generateSingleFile(file, plan, prompt, alreadyGeneratedFiles) {
+  const system = buildFileCodeSystem(plan.files, alreadyGeneratedFiles, {
+    entities: plan.entities,
+    apiEndpoints: plan.apiEndpoints,
+  });
 
-// Generate a single file's code
-async function generateSingleFile(file, allFiles, prompt, alreadyGeneratedFiles){
-     const system = buildFileCodeSystem(allFiles, alreadyGeneratedFiles);
+  const userMsg = `Project: ${prompt}\n\nWrite the complete, runnable code for: ${file.path}\nLayer: ${file.layer}\nPurpose: ${file.description}`;
 
-     const userMsg = `Project: ${prompt}\n\nWrite the complete code for: ${file.path}\nPurpose: ${file.description}`;
-//      const result = await generateObject(...);
-//      const object = result.object;
+  console.log(`[LangChain] Creating ${file.layer} file: ${file.path}...`);
+  const structuredLlm = llm.withStructuredOutput(FileCodeSchema);
 
-// system = How should the AI work?
-// prompt = What should the AI do?
-// schema = What structure should the response follow?
-     console.log(`[AI] Creating file: ${file.path}...`);
-     const { object } = await generateObject({
-        model,
-        schema: FileCodeSchema,
-        system,
-        prompt: userMsg,
-        maxRetries: 2,
-        maxOutputTokens: 2000,
-     })
+  const object = await structuredLlm.invoke([
+    new SystemMessage(system),
+    new HumanMessage(userMsg),
+  ]);
 
-     let code = normalizeContent(object.code);
+  let code = normalizeContent(object.code);
+  if (code.trim().length === 0) {
+    throw new Error("Generated code is empty after normalization");
+  }
 
-     if(code.trim().length === 0){
-        throw new Error("Generated code is empty after normalization");
-     }
+  // Unified post-generation validation for both Frontend (/client/*) and Backend (/server/*)
+  const isFrontend = file.layer === "frontend" || file.path.startsWith("/client/");
+  const normalizedPath = isFrontend ? file.path.replace(/^\/client/, "") : file.path;
+  const scopedPlannedFiles = isFrontend
+    ? plan.files
+        .filter((f) => f.layer === "frontend" || f.path.startsWith("/client/"))
+        .map((f) => ({ ...f, path: f.path.replace(/^\/client/, "") }))
+    : plan.files.filter((f) => f.layer === "backend" || f.path.startsWith("/server/"));
 
-     // Apply post-generation validation and auto-fixing
-     const validation = validateAndFixCode(code, file.path, {allPlannedFiles: allFiles});
+  const validation = validateAndFixCode(code, normalizedPath, {
+    layer: isFrontend ? "frontend" : "backend",
+    allPlannedFiles: scopedPlannedFiles,
+  });
+  code = validation.code;
 
-     code = validation.code;
+  if (validation.warnings.length > 0) {
+    console.log(
+      `[Validator] Code adjustments for ${file.path}:\n  - ${validation.warnings.join("\n  - ")}`
+    );
+  }
 
-     if(validation.warnings.length > 0){
-        console.log(`[Validator] Code adjustments for ${file.path}:\n  - ${validation.warnings.join("\n  - ")}`);
-     }
-
-     console.log(`[AI] Created file: ${file.path} (${code.length} chars)`);
-     return {path: file.path, code}
+  console.log(`[LangChain] Created file: ${file.path} (${code.length} chars)`);
+  return { path: file.path.startsWith("/") ? file.path : `/${file.path}`, code };
 }
 
+// --- 2. LangGraph State Definition ---
+const MernGraphState = Annotation.Root({
+  prompt: Annotation(),
+  callbacks: Annotation(),
+  plan: Annotation(),
+  files: Annotation({
+    reducer: (prev, next) => ({ ...(prev || {}), ...(next || {}) }),
+    default: () => ({}),
+  }),
+  failedFiles: Annotation({
+    reducer: (_, next) => next || [],
+    default: () => [],
+  }),
+  retryRound: Annotation({
+    reducer: (_, next) => next,
+    default: () => 0,
+  }),
+});
 
+// --- 3. LangGraph Nodes ---
 
-// Generate project files: plan first, then build files in order with fallback retries
-export async function generateProject(prompt, callbacks){
-    // Phase 1: Plan
-    console.log(`[AI] Phase 1: Planning file structure for: "${prompt.slice(0,80)}..."`);
-    const { object: plan } = await generateObject({
-        model,
-        schema: FilePlanSchema,
-        system: FILE_PLAN_SYSTEM,
-        prompt: `Plan a React website for: ${prompt}`,
-        maxOutputTokens: 4000,
-        maxRetries: 2,
+// Node 1: Full-Stack Architect
+async function architectNode(state) {
+  console.log(
+    `[LangGraph:Architect] Planning MERN architecture for: "${state.prompt.slice(0, 80)}..."`
+  );
+  const planner = llm.withStructuredOutput(FilePlanSchema);
+
+  const plan = await planner.invoke([
+    new SystemMessage(FILE_PLAN_SYSTEM),
+    new HumanMessage(`Plan a web application for: ${state.prompt}`),
+  ]);
+
+  // Normalize file paths to ensure /client/ and /server/ prefixes
+  plan.files = plan.files.map((f) => {
+    let p = f.path.startsWith("/") ? f.path : `/${f.path}`;
+    if (!p.startsWith("/client/") && !p.startsWith("/server/")) {
+      p = f.layer === "backend" ? `/server${p}` : `/client${p}`;
+    }
+    return { ...f, path: p };
+  });
+
+  if (!plan.files.find((f) => f.path === "/client/App.js")) {
+    plan.files.unshift({
+      path: "/client/App.js",
+      layer: "frontend",
+      description: "Main React application entry point",
+      exports: "default App",
+      imports: ["./styles.css"],
     });
+  }
 
-    if(!plan.files.find((f)=> f.path === "/App.js")){
-        plan.files.unshift({
-            path: "/App.js",
-            description: "Main application entry point",
-            exports: "default App",
-            imports: ["./styles.css"],
-        })
-    }
+  if (!plan.files.find((f) => f.path === "/client/styles.css")) {
+    plan.files.push({
+      path: "/client/styles.css",
+      layer: "frontend",
+      description: "Global CSS: Google Font import, keyframe animations, utility classes",
+      exports: "none",
+      imports: [],
+    });
+  }
 
-    if(!plan.files.find((f)=> f.path === "/styles.css")){
-        plan.files.push({
-             path: "/styles.css",
-            description: "Global CSS: Google Font import, keyframe animations, utility classes",
-            exports: "none",
-            imports: [],
-        })
-    }
+  if (state.callbacks?.onPlan) {
+    await state.callbacks.onPlan(plan);
+  }
 
-    if(callbacks?.onPlan){
-        await callbacks.onPlan(plan)
-    }
+  return { plan };
+}
 
-    console.log(`[AI] Phase 2: Generating ${plan.files.length} files in parallel (concurrency=${MAX_CONCURRENCY}): ${plan.files.map((f)=> f.path).join(", ")}`);
+// Node 2: Backend Builder (Generates MongoDB Models + Express API first)
+async function backendBuilderNode(state) {
+  const backendFiles = state.plan.files.filter(
+    (f) => f.layer === "backend" || f.path.startsWith("/server/")
+  );
 
-    
-//         const plan = {
-//     files: [
-//         {
-//             path: "/App.js",
-//             description: "Main application component",
-//             exports: "default App",
-//             imports: ["./Navbar.js", "./styles.css"]
-//         },
-//         {
-//             path: "/Navbar.js",
-//             description: "Navigation bar",
-//             exports: "default Navbar",
-//             imports: []
-//         },
-//         {
-//             path: "/styles.css",
-//             description: "Global website styling",
-//             exports: "none",
-//             imports: []
-//         }
-//     ],
-//     projectName: "My Portfolio",
-//     projectDescription: "A modern, responsive portfolio website"
-// };
+  if (backendFiles.length === 0) {
+    return { files: {}, failedFiles: [] };
+  }
 
-    const files = {};
-    let pendingFiles = plan.files.map((f)=>({...f}));
+  console.log(
+    `[LangGraph:Backend] Generating ${backendFiles.length} server files: ${backendFiles
+      .map((f) => f.path)
+      .join(", ")}`
+  );
 
-//   pendingFiles =  [
-//   { path: "/App.js", description: "Main application component",
-//     exports: "default App", imports: ["./Navbar.js", "./styles.css"] },
-//   { path: "/Navbar.js", description: "Navigation bar component",
-//     exports: "default Navbar", imports: ["./styles.css"] },
-//   { path: "/styles.css", description: "Global CSS styles",
-//     exports: "none", imports: [] }
-// ]
+  const built = {};
+  const failed = [];
 
-    const maxRetryRounds = 2;
-
-
-    for (let round = 0; round <= maxRetryRounds; round++) {
-        if(pendingFiles.length === 0) break;
-
-        if(round > 0){
-            console.log(
-                `[AI] Retry round ${round}/${maxRetryRounds} for ${pendingFiles.length} failed files: ${pendingFiles.map((f) => f.path).join(", ")}`,
-            );
+  await pMap(
+    backendFiles,
+    async (file) => {
+      try {
+        if (state.callbacks?.onFileStart) {
+          await state.callbacks.onFileStart(file.path);
         }
+        const res = await generateSingleFile(file, state.plan, state.prompt, state.files);
+        built[res.path] = res.code;
+        if (state.callbacks?.onFileComplete) {
+          await state.callbacks.onFileComplete(res.path, res.code);
+        }
+      } catch (err) {
+        console.warn(`[LangGraph:Backend] Failed ${file.path}: ${err?.message || err}`);
+        failed.push(file);
+      }
+    },
+    { concurrency: MAX_CONCURRENCY }
+  );
 
-//   pendingFiles =  [
-//   { path: "/App.js", description: "Main application component",
-//     exports: "default App", imports: ["./Navbar.js", "./styles.css"] },
-//   { path: "/Navbar.js", description: "Navigation bar component",
-//     exports: "default Navbar", imports: ["./styles.css"] },
-//   { path: "/styles.css", description: "Global CSS styles",
-//     exports: "none", imports: [] }
-// ]
-
-        const results = await pMap(
-            pendingFiles,
-            async (file) => {
-                try {
-                    if (callbacks?.onFileStart){
-                        await callbacks.onFileStart(file.path)
-                    }
-
-                    const singleResult = await generateSingleFile(file, plan.files, prompt, files) // return {path: file.path, code}
-
-                    if(callbacks?.onFileComplete){
-                        await callbacks.onFileComplete(file.path, singleResult.code)
-                    }
-                    return {success: true, file, result: singleResult } 
-                } catch (err) {
-                    return { success: false, file, error: err };
-                }
-            },
-            {concurrency: MAX_CONCURRENCY},
-        )
-
-// const results = [
-//     {
-//         success: true,
-//         file: { path: "/App.js" /* other properties */ },
-//         result: { path: "/App.js", code: "..." }
-//     },
-//     {
-//         success: false,
-//         file: { path: "/Navbar.js" /* other properties */ },
-//         error: Error("AI API request failed")
-//     },
-//     {
-//         success: true,
-//         file: { path: "/styles.css" /* other properties */ },
-//         result: { path: "/styles.css", code: "..." }
-//     }
-// ];
-
-
-
-         const failedFiles = [];
-         for (const entry of results) {
-            if (entry.success) {
-                const { path, code } = entry.result;
-                files[path.startsWith("/") ? path : "/" + path] = code;
-            }else{
-                console.warn(`[AI] File ${entry.file.path} failed in round ${round}: ${entry.error?.message || entry.error}`);
-                failedFiles.push(entry.file)
-            }
-         }
-         pendingFiles = failedFiles;
-    }
-
-            
-// function processNumber(callback) {
-//     callback(5);
-// }                                   // callback function
-
-// processNumber((x) => {
-//     console.log(x);
-// });
-
-
-
-    if(pendingFiles.length > 0){
-        const failedPaths = pendingFiles.map((f)=>f.path).join(", ");
-        console.error(`[AI] Failed to generate ${pendingFiles.length} files after all retry rounds: ${failedPaths}`);
-
-        // if (pendingFiles.some((f) => f.path === "/App.js")){
-        //     const ext = file.path.split(".").pop()?.toLowerCase();
-
-        //     if(ext === "css"){
-        //         files[file.path] = `/* ${file.description} — Generation failed, please retry */\n`
-        //     }else{
-        //         files[file.path] = "import React from 'react';\n\n" + 
-        //         `// ⚠️ This file could not be generated. Please retry.\n` +
-        //         `// Purpose: ${file.description}\n\n` + 
-        //         "export default function Placeholder() {\n" +
-        //         "  return (\n" +
-        //             "    <div className='p-8 text-center text-zinc-400'>\n" +
-        //             "      <p>⚠️ Component failed to generate. Please try again.</p>\n" +
-        //             "    </div>\n" +
-        //             "  );\n" +
-        //             "}\n";
-        //     }
-        // }
-
-       const file = pendingFiles.find((f) => f.path === "/App.js");
-
-if (file) {
-    const ext = file.path.split(".").pop()?.toLowerCase();
-
-    if (ext === "css") {
-        files[file.path] =
-            `/* ${file.description} — Generation failed, please retry */\n`;
-    } else {
-        files[file.path] =
-            "import React from 'react';\n\n" +
-            `// ⚠️ This file could not be generated. Please retry.\n` +
-            `// Purpose: ${file.description}\n\n` +
-            "export default function Placeholder() {\n" +
-            "  return (\n" +
-            "    <div className='p-8 text-center text-zinc-400'>\n" +
-            "      <p>⚠️ Component failed to generate. Please try again.</p>\n" +
-            "    </div>\n" +
-            "  );\n" +
-            "}\n";
-    }
-} 
-
-
-
-    }
-
-    if(!files["/App.js"]){
-        throw new Error("AI did not generate /App.js entry point");
-    }
-
-    return {files, description: plan.projectDescription}
+  return { files: built, failedFiles: failed };
 }
 
+// Node 3: Frontend Builder (Receives generated Backend files + API contract)
+async function frontendBuilderNode(state) {
+  const frontendFiles = state.plan.files.filter(
+    (f) => f.layer === "frontend" || f.path.startsWith("/client/")
+  );
 
+  console.log(
+    `[LangGraph:Frontend] Generating ${frontendFiles.length} client files: ${frontendFiles
+      .map((f) => f.path)
+      .join(", ")}`
+  );
 
+  const built = {};
+  const failed = [...state.failedFiles];
 
+  await pMap(
+    frontendFiles,
+    async (file) => {
+      try {
+        if (state.callbacks?.onFileStart) {
+          await state.callbacks.onFileStart(file.path);
+        }
+        const res = await generateSingleFile(file, state.plan, state.prompt, state.files);
+        built[res.path] = res.code;
+        if (state.callbacks?.onFileComplete) {
+          await state.callbacks.onFileComplete(res.path, res.code);
+        }
+      } catch (err) {
+        console.warn(`[LangGraph:Frontend] Failed ${file.path}: ${err?.message || err}`);
+        failed.push(file);
+      }
+    },
+    { concurrency: MAX_CONCURRENCY }
+  );
 
-export async function reviseProject(prompt, manifest, relevantFiles, recentMessages){
-    const contextParts = [];
-
-    contextParts.push("## Current Project Files (manifest)");
-    contextParts.push("```");
-
-    // manifest.push({path, hash: entry.hash, size: entry.content.length})
-    for (const f of manifest) {
-        contextParts.push(`${f.path} (${f.hash}, ${f.size}B)`)
-    }
-    contextParts.push("```");
-
-
-    if(Object.keys(relevantFiles).length > 0){
-        contextParts.push("\n## File Contents (for reference)");
-        for (const [path, content] of Object.entries(relevantFiles)) {
-        contextParts.push(`\n### ${path}\n\`\`\`\n${content}\n\`\`\``)
-    }
-    }
-
-
-    if(recentMessages.length > 0){
-        contextParts.push("\n## Recent Conversation");
-        for (const msg of recentMessages.slice(-3)) {
-        contextParts.push(`${msg.role}: ${msg.content}`)
-    }
-    }
-
-    contextParts.push(`\n## Revision Request\n${prompt}`);
-
-    console.log("[AI] Revising project...");
-
-
-   // schema: RevisionResultSchema,
-  // system: REVISE_SYSTEM,
- // schema is formatted output
-// system is formatted input
-
-
-    const { object: rawParsed } = await generateObject({
-        model,
-        schema: RevisionResultSchema,
-        system: REVISE_SYSTEM,
-        prompt: contextParts.join("\n"),
-        maxRetries: 2
-    })
-
-
-
-    if(rawParsed && Array.isArray(rawParsed.operations)){
-        rawParsed.operations = rawParsed.operations.map((op)=>{
-            if(!op || typeof op !== "object") return op;
-
-            let opStr = String(op.op || "").trim().toLowerCase();
-
-            if(["create", "add", "new"].includes(opStr)) op.op = "create";
-            else if (["update", "edit", "modify", "patch"].includes(opStr)) op.op = "update";
-            else if (["delete", "remove", "del", "rm"].includes(opStr)) op.op = "delete";
-
-            if(op.path && typeof op.path === "string" && !op.path.startsWith("/")){
-                op.path = "/" + op.path;
-            }
-
-            if (op.content) op.content = normalizeContent(op.content);
-            if (op.search) op.search = normalizeContent(op.search);
-            if (op.replace) op.replace = normalizeContent(op.replace);
-
-            if (op.op === "create" && op.content){
-                const validation = validateRevisionContent(op.content, op.path, "create");
-                op.content = validation.content;
-                if(validation.warnings.length > 0){
-                    console.log(`[Validator] Revision Create adjustments for ${op.path}:\n  - ${validation.warnings.join("\n  - ")}`);
-                }
-            }else if(op.op === "update" && op.replace){
-                 const validation = validateRevisionContent(op.replace, op.path, "update");
-                 op.replace = validation.content;
-                 if(validation.warnings.length > 0){
-                    console.log(`[Validator] Revision Update adjustments for ${op.path}:\n  - ${validation.warnings.join("\n  - ")}`);
-                 }
-            }
-            return op;
-        })
-    }
-    
-    return rawParsed;
+  return { files: built, failedFiles: failed };
 }
 
+// Node 4: Self-Healing Repair Node (Retries any failed files up to 2 rounds)
+async function repairNode(state) {
+  const nextRound = state.retryRound + 1;
+  console.log(
+    `[LangGraph:Repair] Retry round ${nextRound}/2 for ${state.failedFiles.length} files: ${state.failedFiles
+      .map((f) => f.path)
+      .join(", ")}`
+  );
 
+  const recovered = {};
+  const stillFailed = [];
 
+  await pMap(
+    state.failedFiles,
+    async (file) => {
+      try {
+        if (state.callbacks?.onFileStart) {
+          await state.callbacks.onFileStart(file.path);
+        }
+        const res = await generateSingleFile(file, state.plan, state.prompt, state.files);
+        recovered[res.path] = res.code;
+        if (state.callbacks?.onFileComplete) {
+          await state.callbacks.onFileComplete(res.path, res.code);
+        }
+      } catch (err) {
+        console.warn(
+          `[LangGraph:Repair] File ${file.path} failed round ${nextRound}: ${err?.message || err}`
+        );
+        stillFailed.push(file);
+      }
+    },
+    { concurrency: MAX_CONCURRENCY }
+  );
 
-export async function generateSingleFileFix({ targetFile, currentCode, errorMessage, stackTrace, allFiles }) {
-    const allPlannedFiles = Object.keys(allFiles || {}).map((path) => ({ path }));
+  return { files: recovered, failedFiles: stillFailed, retryRound: nextRound };
+}
 
-    const system = `You are an expert React and Tailwind CSS AI Debugger.
+function routeAfterGeneration(state) {
+  if (state.failedFiles.length > 0 && state.retryRound < 2) {
+    return "repair";
+  }
+  return END;
+}
+
+const mernWorkflow = new StateGraph(MernGraphState)
+  .addNode("architect", architectNode)
+  .addNode("backendBuilder", backendBuilderNode)
+  .addNode("frontendBuilder", frontendBuilderNode)
+  .addNode("repair", repairNode)
+  .addEdge(START, "architect")
+  .addEdge("architect", "backendBuilder")
+  .addEdge("backendBuilder", "frontendBuilder")
+  .addConditionalEdges("frontendBuilder", routeAfterGeneration, {
+    repair: "repair",
+    [END]: END,
+  })
+  .addConditionalEdges("repair", routeAfterGeneration, {
+    repair: "repair",
+    [END]: END,
+  })
+  .compile();
+
+// --- 4. Exported Service Functions ---
+
+export async function generateProject(prompt, callbacks) {
+  const result = await mernWorkflow.invoke({ prompt, callbacks });
+  const files = { ...result.files };
+
+  if (!files["/client/App.js"]) {
+    throw new Error("LangGraph AI did not generate /client/App.js entry point");
+  }
+
+  return {
+    files,
+    description: result.plan?.projectDescription || prompt,
+  };
+}
+
+export async function reviseProject(prompt, manifest, relevantFiles, recentMessages) {
+  const contextParts = [];
+
+  contextParts.push("## Current Project Files (manifest)");
+  contextParts.push("```");
+  for (const f of manifest) {
+    contextParts.push(`${f.path} (${f.hash}, ${f.size}B)`);
+  }
+  contextParts.push("```");
+
+  if (Object.keys(relevantFiles).length > 0) {
+    contextParts.push("\n## File Contents (for reference)");
+    for (const [path, content] of Object.entries(relevantFiles)) {
+      contextParts.push(`\n### ${path}\n\`\`\`\n${content}\n\`\`\``);
+    }
+  }
+
+  if (recentMessages.length > 0) {
+    contextParts.push("\n## Recent Conversation");
+    for (const msg of recentMessages.slice(-3)) {
+      contextParts.push(`${msg.role}: ${msg.content}`);
+    }
+  }
+
+  contextParts.push(`\n## Revision Request\n${prompt}`);
+
+  console.log("[LangChain] Revising Full-Stack MERN project...");
+  const structuredRevise = llm.withStructuredOutput(RevisionResultSchema);
+
+  const rawParsed = await structuredRevise.invoke([
+    new SystemMessage(REVISE_SYSTEM),
+    new HumanMessage(contextParts.join("\n")),
+  ]);
+
+  if (rawParsed && Array.isArray(rawParsed.operations)) {
+    rawParsed.operations = rawParsed.operations.map((op) => {
+      if (!op || typeof op !== "object") return op;
+
+      let opStr = String(op.op || "").trim().toLowerCase();
+      if (["create", "add", "new"].includes(opStr)) op.op = "create";
+      else if (["update", "edit", "modify", "patch"].includes(opStr)) op.op = "update";
+      else if (["delete", "remove", "del", "rm"].includes(opStr)) op.op = "delete";
+
+      if (op.path && typeof op.path === "string" && !op.path.startsWith("/")) {
+        op.path = "/" + op.path;
+      }
+
+      if (op.content) op.content = normalizeContent(op.content);
+      if (op.search) op.search = normalizeContent(op.search);
+      if (op.replace) op.replace = normalizeContent(op.replace);
+
+      const isClientFile = op.path?.startsWith("/client/");
+      const normalizedOpPath = isClientFile ? op.path.replace(/^\/client/, "") : op.path;
+
+      if (op.op === "create" && op.content) {
+        const validation = validateRevisionContent(op.content, normalizedOpPath, "create");
+        op.content = validation.content;
+      } else if (op.op === "update" && op.replace) {
+        const validation = validateRevisionContent(op.replace, normalizedOpPath, "update");
+        op.replace = validation.content;
+      }
+      return op;
+    });
+  }
+
+  return rawParsed;
+}
+
+export async function generateSingleFileFix({
+  targetFile,
+  currentCode,
+  errorMessage,
+  stackTrace,
+  allFiles,
+}) {
+  const isClient = targetFile.startsWith("/client/");
+  const system = isClient
+    ? `You are an expert React and Tailwind CSS AI Debugger.
 Fix the compilation, syntax, missing-file, or runtime error in "${targetFile}".
-Return the complete, working file code inside the structured JSON schema.
 Rules:
-- Ensure all imports use valid relative paths matching the project files.
-- Ensure the component has a valid default export if it is a JSX/JS React component.
-- Use Tailwind CSS classes for styling.
-- Do NOT return empty code or placeholder comments.`;
+- Ensure all imports use valid relative paths matching the /client/ project files.
+- Ensure the component has a valid default export.
+- Use Tailwind CSS classes and Font Awesome icons.
+- Do NOT return empty code.`
+    : `You are an expert Node.js, Express, and Mongoose AI Debugger.
+Fix the syntax, import, route, or schema error in "${targetFile}".
+Return complete, runnable JavaScript code.`;
 
-    const prompt = `Target File: ${targetFile}
+  const prompt = `Target File: ${targetFile}
 Error Message: ${errorMessage}
 Stack Trace: ${stackTrace || "N/A"}
 
 Available Project Files:
 ${Object.keys(allFiles || {}).join("\n")}
 
-Current Content of ${targetFile} (may be empty or broken):
+Current Content of ${targetFile}:
 \`\`\`
 ${currentCode || "// Empty file"}
-\`\`\`
+\`\`\``;
 
-Provide the complete, repaired code for ${targetFile}.`;
+  console.log(`[LangChain Debugger] Repairing ${targetFile}...`);
+  const structuredFix = llm.withStructuredOutput(FileCodeSchema);
+  const object = await structuredFix.invoke([
+    new SystemMessage(system),
+    new HumanMessage(prompt),
+  ]);
 
-    console.log(`[AI Debugger] Repairing ${targetFile}...`);
+  let code = normalizeContent(object.code);
+  if (code.trim().length === 0) {
+    throw new Error("AI Debugger returned empty code");
+  }
 
-    const { object } = await generateObject({
-        model,
-        schema: FileCodeSchema,
-        system,
-        prompt,
-        maxRetries: 2,
-        maxOutputTokens: 3000,
-    });
+  const normalizedPath = isClient ? targetFile.replace(/^\/client/, "") : targetFile;
+  const scopedPlannedFiles = isClient
+    ? Object.keys(allFiles || {})
+        .filter((p) => p.startsWith("/client/"))
+        .map((p) => ({ path: p.replace(/^\/client/, "") }))
+    : Object.keys(allFiles || {})
+        .filter((p) => p.startsWith("/server/"))
+        .map((p) => ({ path: p }));
 
-    let code = normalizeContent(object.code);
+  code = validateAndFixCode(code, normalizedPath, {
+    layer: isClient ? "frontend" : "backend",
+    allPlannedFiles: scopedPlannedFiles,
+  }).code;
 
-    if (code.trim().length === 0) {
-        throw new Error("AI Debugger returned empty code");
-    }
-
-    // Run your existing post-generation validator & auto-fixer
-    const validation = validateAndFixCode(code, targetFile, { allPlannedFiles });
-    code = validation.code;
-
-    console.log(`[AI Debugger] Repaired ${targetFile} (${code.length} chars)`);
-    return code;
+  return code;
 }
-
-
-
-// Inside services/project/services/ai.js
-import { generateText, Output } from "ai";
-import { z } from "zod";
-// Uses your existing model setup in ai.js
 
 const InlineEditSchema = z.object({
   updatedFileCode: z
@@ -439,22 +441,28 @@ const InlineEditSchema = z.object({
     .describe("A brief 1-sentence summary of what was changed."),
 });
 
-export async function generateInlineEdit({ filePath, fullCode, selectedCode, instruction }) {
-  const { output } = await generateText({
-    model: openrouter("google/gemini-2.5-flash"), // or your configured model variable in ai.js
-    output: Output.object({
-      schema: InlineEditSchema,
-    }),
-    system: `You are an expert React & Tailwind CSS inline code editor (like Cursor Cmd+K / Codex).
+export async function generateInlineEdit({
+  filePath,
+  fullCode,
+  selectedCode,
+  instruction,
+}) {
+  const inlineLlm = new ChatOpenAI({
+    model: "google/gemini-2.5-flash",
+    apiKey: process.env.OPENROUTER_API_KEY,
+    configuration: {
+      baseURL: "https://openrouter.ai/api/v1",
+    },
+  }).withStructuredOutput(InlineEditSchema);
+
+  return inlineLlm.invoke([
+    new SystemMessage(`You are an expert Full-Stack MERN & React inline code editor.
 Modify ONLY the highlighted snippet inside the provided file according to the user's instruction.
-Rules:
-- Keep all surrounding imports, exports, state, and unrelated JSX completely intact.
-- Return the complete, runnable file code in 'updatedFileCode'.
-- Ensure valid JSX syntax and default exports are preserved.`,
-    prompt: `File: ${filePath}
+Keep all surrounding imports, exports, state, and unrelated code completely intact.`),
+    new HumanMessage(`File: ${filePath}
 
 Highlighted Selection to Modify:
-\`\`\`jsx
+\`\`\`
 ${selectedCode}
 \`\`\`
 
@@ -462,10 +470,8 @@ User Instruction:
 ${instruction}
 
 Full File Context:
-\`\`\`jsx
+\`\`\`
 ${fullCode}
-\`\`\``,
-  });
-
-  return output;
+\`\`\``),
+  ]);
 }
