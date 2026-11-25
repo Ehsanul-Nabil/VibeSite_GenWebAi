@@ -14,6 +14,9 @@ import AutomateHome from './pages/automate/Home';
 import Agents from './pages/automate/Agents';
 import CreateAgent from './pages/automate/CreateAgent';
 import Integration from './pages/automate/Integration';
+import WorkspaceIDE from "./pages/WorkspaceIDE";
+import CreateProject from "./pages/CreateProject";
+
 
 const App = () => {
   return (
@@ -29,8 +32,8 @@ const App = () => {
         {/* <Route path='/dashboard' element={userData?<Dashboard/>:<Home/>}/> */}
         <Route path='/dashboard' element={<Dashboard/>}  />
         <Route path="/marketplace" element={<Marketplace />} />
-        <Route path='/builder/:id' element={<BuilderPage />} />
-        <Route path='/preview/:id' element={<PreviewPage />} />
+        <Route path='/builder/:id' element={<BuilderPage />} /> 
+         <Route path='/preview/:id' element={<PreviewPage />} />
         <Route path='/pricing' element={<Pricing/>} />
         <Route path="/marketplace/:id" element={<ListingDetailPage />} />
         {/* Automate AI Routes */}
@@ -38,11 +41,14 @@ const App = () => {
         <Route path='/automate/agents' element={<Agents />} />
         <Route path='/automate/agents/new' element={<CreateAgent />} />
         <Route path='/automate/integrations' element={<Integration />} />
+        <Route path="/project/:id" element={<WorkspaceIDE />} />
+
+        <Route path="/create" element={<CreateProject />} />
       </Route>
 
 
       {/* Public Routes */}
-      <Route path='/publish/:id' element={<PublishPage/>} />
+      {/* <Route path='/publish/:id' element={<PublishPage/>} /> */}
      
      {/* Catch-all */}
       <Route path='*' element={<Navigate to="/" replace />} />

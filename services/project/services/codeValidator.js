@@ -1,13 +1,40 @@
 // Post-generation code validator and auto-fixer
 // Repairs common AI code generation errors for both Frontend (React) and Backend (Node/Express/Mongoose)
+import prettier from "prettier";
 
 const VOID_ELEMENTS = [
   "area", "base", "br", "col", "embed", "hr", "img",
   "input", "link", "meta", "param", "source", "track", "wbr",
 ];
 
+async function formatWithPrettier(code, filePath, warnings) {
+  try {
+    let parser = null;
+    if (filePath.endsWith(".json")) parser = "json";
+    else if (filePath.endsWith(".css")) parser = "css";
+    else if (filePath.endsWith(".html")) parser = "html";
+    else if (filePath.endsWith(".ts") || filePath.endsWith(".tsx")) parser = "typescript";
+    else if (filePath.endsWith(".js") || filePath.endsWith(".jsx")) parser = "babel";
+
+    if (!parser) {
+      return code.trim() + "\n";
+    }
+
+    return await prettier.format(code, {
+      parser,
+      semi: true,
+      singleQuote: false,
+      tabWidth: 2,
+      trailingComma: "es5",
+    });
+  } catch (err) {
+    warnings.push(`${filePath}: Prettier skipped (${err.message.split("\n")[0]})`);
+    return code.trim() + "\n";
+  }
+}
+
 // Validate and auto-fix common AI-generated code issues
-export function validateAndFixCode(code, filePath, context) {
+export async function validateAndFixCode(code, filePath, context) {
   const warnings = [];
   const isCSS = filePath.endsWith(".css");
   const isJSON = filePath.endsWith(".json");
@@ -29,7 +56,8 @@ export function validateAndFixCode(code, filePath, context) {
   code = code.replace(/\n```\s*$/, "");
 
   if (isCSS || isJSON) {
-    return { code: code.trim() + "\n", warnings };
+    const formatted = await formatWithPrettier(code, filePath, warnings);
+    return { code: formatted, warnings };
   }
 
   if (!isJS) {
@@ -39,10 +67,13 @@ export function validateAndFixCode(code, filePath, context) {
   // --- BACKEND (Node.js / Express / Mongoose) Validation ---
   if (isBackend) {
     // Remove accidental TypeScript annotations in Node/Express files
-    code = code.replace(/(\([^)]*?)\s*:\s*(?:string|number|boolean|any|object|void|Request|Response|NextFunction)\s*([,)])/g, (match, before, after) => {
-      warnings.push(`${filePath}: Removed TypeScript type annotation in backend file`);
-      return `${before}${after}`;
-    });
+    code = code.replace(
+      /(\([^)]*?)\s*:\s*(?:string|number|boolean|any|object|void|Request|Response|NextFunction)\s*([,)])/g,
+      (match, before, after) => {
+        warnings.push(`${filePath}: Removed TypeScript type annotation in backend file`);
+        return `${before}${after}`;
+      }
+    );
 
     // Auto-fix relative require() / import paths across /server/* files
     if (context?.allPlannedFiles) {
@@ -51,7 +82,8 @@ export function validateAndFixCode(code, filePath, context) {
       warnings.push(...fixResult.warnings);
     }
 
-    return { code: code.trim() + "\n", warnings };
+    const formatted = await formatWithPrettier(code, filePath, warnings);
+    return { code: formatted, warnings };
   }
 
   // --- FRONTEND (React / JSX) Validation ---
@@ -116,10 +148,13 @@ export function validateAndFixCode(code, filePath, context) {
     return " =";
   });
 
-  code = code.replace(/(\([^)]*?)\s*:\s*(?:string|number|boolean|any|object|void)\s*([,)])/g, (match, before, after) => {
-    warnings.push(`${filePath}: Removed TypeScript type annotation`);
-    return `${before}${after}`;
-  });
+  code = code.replace(
+    /(\([^)]*?)\s*:\s*(?:string|number|boolean|any|object|void)\s*([,)])/g,
+    (match, before, after) => {
+      warnings.push(`${filePath}: Removed TypeScript type annotation`);
+      return `${before}${after}`;
+    }
+  );
 
   // 8. Ensure React import exists if JSX is used
   const hasJSX = /<[A-Za-z]/.test(code);
@@ -136,17 +171,18 @@ export function validateAndFixCode(code, filePath, context) {
     warnings.push(...fixResult.warnings);
   }
 
-  return { code: code.trim() + "\n", warnings };
+  const formatted = await formatWithPrettier(code, filePath, warnings);
+  return { code: formatted, warnings };
 }
 
 // Validate and fix code specifically for revision operations
-export function validateRevisionContent(content, filePath, op) {
+export async function validateRevisionContent(content, filePath, op) {
   if (op === "delete") return { content, warnings: [] };
 
   const isBackend = filePath.startsWith("/server/") || filePath.startsWith("server/");
 
   if (op === "create") {
-    const result = validateAndFixCode(content, filePath, {
+    const result = await validateAndFixCode(content, filePath, {
       layer: isBackend ? "backend" : "frontend",
     });
     return { content: result.code, warnings: result.warnings };

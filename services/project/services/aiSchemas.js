@@ -1,49 +1,166 @@
+// import { z } from "zod";
+
+// export const FilePlanItemSchema = z.object({
+//   path: z
+//     .string()
+//     .describe("Absolute project path starting with /client/ or /server/, e.g. /client/App.js or /server/main.py"),
+//   description: z.string().describe("What this file implements"),
+//   imports: z.array(z.string()).default([]),
+//   exports: z.string().default(""),
+// });
+
+// export const FilePlanSchema = z.object({
+//   projectName: z.string(),
+//   projectDescription: z.string(),
+//   generationMode: z
+//     .enum(["frontend_only", "fullstack_mern", "custom_stack"])
+//     .describe(
+//       "frontend_only for static sites/games/UI-only; fullstack_mern for default full-stack apps; custom_stack when user requests PostgreSQL, MySQL, Prisma, FastAPI, Supabase, or Firebase."
+//     ),
+//   stackConfig: z.object({
+//     frontend: z.string().default("React + Tailwind CSS"),
+//     backend: z.string().default("None"),
+//     database: z.string().default("None"),
+//     language: z.enum(["javascript", "typescript", "python"]).default("javascript"),
+//   }),
+//   isFullStack: z.boolean(),
+//   entities: z
+//     .array(
+//       z.object({
+//         name: z.string(),
+//         collection: z.string(),
+//         fields: z.array(
+//           z.object({
+//             name: z.string(),
+//             type: z.string(),
+//             required: z.boolean().default(false),
+//           })
+//         ),
+//       })
+//     )
+//     .default([]),
+//   apiEndpoints: z
+//     .array(
+//       z.object({
+//         method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+//         path: z.string(),
+//         description: z.string(),
+//         authRequired: z.boolean().default(false),
+//       })
+//     )
+//     .default([]),
+//   seedData: z
+//     .array(
+//       z.object({
+//         collection: z.string(),
+//         records: z.array(z.record(z.any())),
+//       })
+//     )
+//     .default([]),
+//   files: z.array(FilePlanItemSchema),
+// });
+
+// export const FileCodeSchema = z.object({
+//   code: z.string().describe("Complete, runnable source code for this single file"),
+// });
+
+// export const RevisionOperationSchema = z.object({
+//   op: z.enum(["create", "update", "delete"]),
+//   path: z.string(),
+//   content: z.string().optional(),
+//   search: z.string().optional(),
+//   replace: z.string().optional(),
+// });
+
+// export const RevisionResultSchema = z.object({
+//   operations: z.array(RevisionOperationSchema),
+//   description: z.string(),
+// });
+
+// export const DiscoveryResponseSchema = z.object({
+//   assistantReply: z.string(),
+//   readyToPlan: z.boolean(),
+//   quickReplies: z.array(z.string()),
+//   brief: z.object({
+//     projectName: z.string(),
+//     summary: z.string(),
+//     detectedMode: z
+//       .enum(["frontend_only", "fullstack_mern", "custom_stack"])
+//       .default("fullstack_mern"),
+//     stackSummary: z.string().default("React + Express + MongoDB"),
+//     targetUsers: z.array(z.string()),
+//     selectedFeatures: z.array(z.string()),
+//     optionalAddOns: z.array(z.string()),
+//   }),
+// });
+
+
 import { z } from "zod";
 
-export const FileEntrySchema = z.object({
+export const FilePlanItemSchema = z.object({
   path: z
     .string()
-    .describe(
-      "File path: use /server/... for Express/MongoDB files (e.g. /server/server.js, /server/models/Task.js) and /client/... for React files (e.g. /client/App.js, /client/styles.css, /client/components/Navbar.js)"
-    ),
-  layer: z
-    .enum(["backend", "frontend"])
-    .describe("backend for Node/Express/Mongoose, frontend for React/Tailwind"),
-  description: z.string().describe("One-sentence summary of what this file does"),
-  exports: z.string().describe("Exported symbol e.g. 'default App', 'default Header', 'router', 'none'"),
-  imports: z.array(z.string()).describe("Relative or package imports used by this file"),
+    .describe("Absolute project path starting with /client/ or /server/, e.g. /client/App.js or /server/main.py"),
+  description: z.string().describe("What this file implements"),
+  imports: z.array(z.string()).default([]),
+  exports: z.string().default(""),
 });
 
 export const FilePlanSchema = z.object({
   projectName: z.string(),
   projectDescription: z.string(),
-  isFullStack: z
-    .boolean()
-    .describe("True when the user requests a full-stack app, CRUD app, SaaS, store, or database-backed tool; false for pure static landing pages or standalone browser games like Tic Tac Toe."),
+  generationMode: z
+    .enum(["frontend_only", "fullstack_mern", "custom_stack"])
+    .describe(
+      "frontend_only for static sites/games/UI-only; fullstack_mern for default full-stack apps; custom_stack when user requests PostgreSQL, MySQL, Prisma, FastAPI, Supabase, or Firebase."
+    ),
+  stackConfig: z.object({
+    frontend: z.string().default("React + Tailwind CSS"),
+    backend: z.string().default("None"),
+    database: z.string().default("None"),
+    language: z.enum(["javascript", "typescript", "python"]).default("javascript"),
+  }),
+  isFullStack: z.boolean(),
   entities: z
     .array(
       z.object({
-        name: z.string().describe("Mongoose model name e.g. Task, Product, Booking"),
-        fields: z.array(z.string()).describe("Schema fields e.g. title:String, completed:Boolean, price:Number"),
+        name: z.string(),
+        collection: z.string(),
+        fields: z.array(
+          z.object({
+            name: z.string(),
+            type: z.string(),
+            required: z.boolean().default(false),
+          })
+        ),
       })
     )
     .default([]),
   apiEndpoints: z
     .array(
       z.object({
-        method: z.enum(["GET", "POST", "PUT", "DELETE"]),
-        path: z.string().describe("e.g. /api/tasks or /api/tasks/:id"),
+        method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+        path: z.string(),
         description: z.string(),
-        requestBody: z.string().optional(),
-        responseShape: z.string(),
+        authRequired: z.boolean().default(false),
       })
     )
     .default([]),
-  files: z.array(FileEntrySchema),
+  seedData: z
+    .array(
+      z.object({
+        collection: z.string(),
+        records: z
+          .array(z.string())
+          .describe("JSON-stringified sample documents for this collection"),
+      })
+    )
+    .default([]),
+  files: z.array(FilePlanItemSchema),
 });
 
 export const FileCodeSchema = z.object({
-  code: z.string().describe("Complete, runnable source code for the requested file"),
+  code: z.string().describe("Complete, runnable source code for this single file"),
 });
 
 export const RevisionOperationSchema = z.object({
@@ -56,5 +173,22 @@ export const RevisionOperationSchema = z.object({
 
 export const RevisionResultSchema = z.object({
   operations: z.array(RevisionOperationSchema),
-  description: z.string().optional(),
+  description: z.string(),
+});
+
+export const DiscoveryResponseSchema = z.object({
+  assistantReply: z.string(),
+  readyToPlan: z.boolean(),
+  quickReplies: z.array(z.string()),
+  brief: z.object({
+    projectName: z.string(),
+    summary: z.string(),
+    detectedMode: z
+      .enum(["frontend_only", "fullstack_mern", "custom_stack"])
+      .default("fullstack_mern"),
+    stackSummary: z.string().default("React + Express + MongoDB"),
+    targetUsers: z.array(z.string()),
+    selectedFeatures: z.array(z.string()),
+    optionalAddOns: z.array(z.string()),
+  }),
 });

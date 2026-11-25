@@ -107,6 +107,7 @@ export async function verifyEmail(req, res) {
 
 
 export async function sendLoginOtp(req, res) {
+    console.log('dfkjlkfjkljdfioufiofjijj')
   try {
     const { email, password } = req.body
 

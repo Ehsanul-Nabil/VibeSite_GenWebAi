@@ -1,11 +1,21 @@
+import crypto from "crypto";
 import { Project } from "../models/Project.js";
-import { reviseProject, generateSingleFileFix } from "../services/ai.js";
+import {
+  reviseProject,
+  generateSingleFileFix,
+  resumeIncompleteProject,
+} from "../services/ai.js";
 import { applyOperations } from "../services/diff.js";
+
+function hashContent(content) {
+  return crypto.createHash("md5").update(content).digest("hex").slice(0, 12);
+}
 
 export function buildManifest(files) {
   const manifest = [];
-  for (const [path, entry] of Object.entries(files)) {
-    manifest.push({ path, hash: entry.hash, size: entry.content.length });
+  for (const [path, entry] of Object.entries(files || {})) {
+    const content = typeof entry === "string" ? entry : entry?.content || "";
+    manifest.push({ path, hash: entry?.hash || hashContent(content), size: content.length });
   }
   return manifest;
 }
@@ -31,16 +41,97 @@ export async function chat(req, res) {
     return;
   }
 
-  project.status = "revising";
+  const hasUnfinishedFiles =
+    project.status === "failed" ||
+    Object.values(project.files || {}).some(
+      (entry) =>
+        entry?.hash === "pending" ||
+        entry?.hash === "failed" ||
+        (typeof entry?.content === "string" &&
+          (entry.content.startsWith("// Planned:") ||
+            entry.content.startsWith("// Generation stopped")))
+    );
+
+  project.status = hasUnfinishedFiles ? "generating" : "revising";
   project.messages.push({ role: "user", content: prompt, timestamp: new Date() });
   await project.save();
 
   try {
+    // Path A: Resume incomplete/failed project generation file-by-file
+    if (hasUnfinishedFiles && Array.isArray(project.filesPlanned) && project.filesPlanned.length > 0) {
+      const result = await resumeIncompleteProject({
+        prompt: `${project.description}\n\nAdditional user note: ${prompt}`,
+        planFiles: project.filesPlanned,
+        existingFiles: project.files || {},
+        entities: project.entities || [],
+        apiEndpoints: project.apiEndpoints || [],
+        onFileStart: async (filePath) => {
+          await Project.findByIdAndUpdate(project._id, { currentFile: filePath });
+        },
+        onFileComplete: async (filePath, code) => {
+          const fresh = await Project.findById(project._id);
+          if (fresh) {
+            fresh.files = {
+              ...(fresh.files || {}),
+              [filePath]: { content: code, hash: hashContent(code) },
+            };
+            fresh.markModified("files");
+            fresh.currentFile = null;
+            if (!fresh.filesGenerated.includes(filePath)) {
+              fresh.filesGenerated.push(filePath);
+            }
+            fresh.messages.push({
+              role: "assistant",
+              content: `Created file \`${filePath}\``,
+              timestamp: new Date(),
+            });
+            await fresh.save();
+          }
+        },
+      });
+
+      const finalized = await Project.findById(project._id);
+      // Remove any leftover wildcard placeholder paths like /client/components/*.js
+      const cleanedFiles = {};
+      for (const [p, val] of Object.entries(finalized.files || {})) {
+        if (!p.includes("*")) cleanedFiles[p] = val;
+      }
+      finalized.files = cleanedFiles;
+      finalized.markModified("files");
+      finalized.currentFile = null;
+      finalized.status = "completed";
+      finalized.error = null;
+      finalized.version = Math.max(1, (finalized.version || 0) + 1);
+      finalized.messages.push({
+        role: "assistant",
+        content: `Completed all ${result.generatedCount} remaining files! Your project is ready to preview.`,
+        timestamp: new Date(),
+      });
+      await finalized.save();
+
+      const filesObj = {};
+      for (const [path, entry] of Object.entries(finalized.files)) {
+        filesObj[path] = typeof entry === "string" ? entry : entry.content;
+      }
+
+      return res.json({
+        _id: finalized._id,
+        name: finalized.name,
+        description: finalized.description,
+        files: filesObj,
+        messages: finalized.messages,
+        version: finalized.version,
+        status: finalized.status,
+        aiDescription: "Completed remaining project files.",
+      });
+    }
+
+    // Path B: Normal iterative revision on a completed project
     const manifest = buildManifest(project.files);
 
     const relevantFiles = {};
     for (const [path, entry] of Object.entries(project.files)) {
-      relevantFiles[path] = entry.content;
+      relevantFiles[path] = typeof entry === "string" ? entry : entry.content;
     }
 
     const recentMessages = project.messages.slice(-10).map((m) => ({
@@ -80,7 +171,7 @@ export async function chat(req, res) {
 
     const filesObj = {};
     for (const [path, entry] of Object.entries(project.files)) {
-      filesObj[path] = entry.content;
+      filesObj[path] = typeof entry === "string" ? entry : entry.content;
     }
 
     res.json({
@@ -97,8 +188,10 @@ export async function chat(req, res) {
     });
   } catch (err) {
     console.error(`[AI Revision Error] ${err.message}`);
-    project.status = "completed";
-    await project.save();
+    await Project.findByIdAndUpdate(project._id, {
+      status: hasUnfinishedFiles ? "failed" : "completed",
+      currentFile: null,
+    });
     res.status(500).json({ error: err.message || "Failed to process revision request" });
   }
 }
@@ -114,7 +207,6 @@ export async function autoFixError(req, res) {
       return res.status(404).json({ error: "Project not found" });
     }
 
-    // Resolve both legacy (/App.js) and MERN (/client/App.js) paths seamlessly
     let targetFile = filePath?.startsWith("/") ? filePath : `/${filePath || "App.js"}`;
     if (!project.files?.[targetFile] && project.files?.[`/client${targetFile}`]) {
       targetFile = `/client${targetFile}`;
@@ -135,9 +227,13 @@ export async function autoFixError(req, res) {
     });
 
     if (existingEntry && typeof existingEntry === "object" && "content" in existingEntry) {
-      project.files[targetFile] = { ...existingEntry, content: fixedCode };
+      project.files[targetFile] = {
+        ...existingEntry,
+        content: fixedCode,
+        hash: hashContent(fixedCode),
+      };
     } else {
-      project.files[targetFile] = fixedCode;
+      project.files[targetFile] = { content: fixedCode, hash: hashContent(fixedCode) };
     }
 
     project.markModified("files");

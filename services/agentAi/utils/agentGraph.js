@@ -983,7 +983,7 @@ export const createAgentGraph = async (agent, userId, hasKnowledgeDocs = false) 
       }
     }
 
-    const slicedMessages = allMessages.slice(-20);
+    const slicedMessages = allMessages.slice(-5);
     const sliceOffset = allMessages.length - slicedMessages.length;
 
     let recentMessages = slicedMessages.map((message, idx) => {

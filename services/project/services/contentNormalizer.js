@@ -1,4 +1,4 @@
-// Fix double-escaped newlines/quotes from AI JSON string output
+// Fix double-escaped newlines/quotes from AI JSON or raw text output
 export function normalizeContent(content) {
   if (!content) return "";
 
@@ -14,6 +14,13 @@ export function normalizeContent(content) {
 
   // Normalize \r\n to \n
   content = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  // Strip wrapping markdown code fences if the LLM included them in raw output
+  const trimmed = content.trim();
+  const fenceMatch = trimmed.match(/^```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)\n```\s*$/);
+  if (fenceMatch) {
+    content = fenceMatch[1];
+  }
 
   const realNewlines = (content.match(/\n/g) || []).length;
   const literalBackslashN = (content.match(/\\n/g) || []).length;
