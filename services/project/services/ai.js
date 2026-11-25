@@ -769,12 +769,12 @@ import { validateAndFixCode, validateRevisionContent } from "./codeValidator.js"
 
 // --- 1. LangChain OpenRouter Client ---
 const MODEL = process.env.OPENROUTER_MODEL || "nvidia/nemotron-3.5-lightning:free";
-const MAX_CONCURRENCY = parseInt(process.env.AI_MAX_CONCURRENCY || "1", 10);
+const MAX_CONCURRENCY = parseInt(process.env.AI_MAX_CONCURRENCY || "2", 10);
 
 const llm = new ChatOpenAI({
   model: MODEL,
   apiKey: process.env.OPENROUTER_API_KEY,
-  maxTokens: parseInt(process.env.AI_MAX_TOKENS || "8000", 10),
+  maxTokens: parseInt(process.env.AI_MAX_TOKENS || "16000", 10),
   configuration: {
     baseURL: "https://openrouter.ai/api/v1",
   },
@@ -814,9 +814,31 @@ function extractTextContent(response) {
   return text;
 }
 
-function repairTruncatedJson(raw = "") {
+function sanitizeJsonLikeText(raw = "") {
   let text = String(raw).trim();
   text = text.replace(/^```(?:json)?\s*\n?/i, "").replace(/\n?```\s*$/i, "").trim();
+
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    text = text.slice(firstBrace, lastBrace + 1);
+  }
+
+  // Convert single-quoted string literals into valid double-quoted JSON strings
+  text = text.replace(/'((?:\\.|[^'\\])*)'/g, (_, inner) => {
+    const unescapedSingle = inner.replace(/\\'/g, "'");
+    const escapedDouble = unescapedSingle.replace(/"/g, '\\"');
+    return `"${escapedDouble}"`;
+  });
+
+  // Remove trailing commas before closing braces or brackets
+  text = text.replace(/,\s*([}\]])/g, "$1");
+
+  return text;
+}
+
+function repairTruncatedJson(raw = "") {
+  let text = sanitizeJsonLikeText(raw);
 
   const start = text.indexOf("{");
   if (start === -1) return null;
@@ -974,20 +996,20 @@ Do NOT wrap in markdown code fences or include any text outside the JSON.`
     new HumanMessage(`Create the complete project architecture plan for:\n${state.prompt}`),
   ]);
 
-  let rawText = extractTextContent(response).trim();
-  rawText = rawText.replace(/^```(?:json)?\s*\n?/i, "").replace(/\n?```\s*$/i, "").trim();
-
-  const firstBrace = rawText.indexOf("{");
-  const lastBrace = rawText.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace !== -1) {
-    rawText = rawText.slice(firstBrace, lastBrace + 1);
-  }
+  const cleanedText = sanitizeJsonLikeText(extractTextContent(response));
 
   let parsedJson;
   try {
-    parsedJson = JSON.parse(rawText);
+    parsedJson = JSON.parse(cleanedText);
   } catch (parseErr) {
-    throw new Error(`Architect returned invalid JSON (${parseErr.message}): ${rawText.slice(0, 200)}...`);
+    const repaired = repairTruncatedJson(cleanedText);
+    if (repaired && typeof repaired === "object") {
+      parsedJson = repaired;
+    } else {
+      throw new Error(
+        `Architect returned invalid JSON (${parseErr.message}): ${cleanedText.slice(0, 200)}...`
+      );
+    }
   }
 
   // Unwrap if model nested the plan under a root key (e.g., { plan: { ... } })
