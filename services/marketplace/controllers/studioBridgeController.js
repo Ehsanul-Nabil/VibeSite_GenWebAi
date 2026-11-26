@@ -9,6 +9,17 @@ function resolveUserId(user) {
   return user.id || user.userId || user._id || user.sub || null;
 }
 
+function hasStudioUploadPermission(listing) {
+  if (!listing) return false;
+  if (listing.status === "rejected" || listing.status === "archived") {
+    return false;
+  }
+  if (typeof listing.moderation?.studioUploadPermission === "boolean") {
+    return listing.moderation.studioUploadPermission;
+  }
+  return listing.status === "approved";
+}
+
 /**
  * Resolves either a listingId or purchaseId and verifies whether userId has
  * legitimate access to the listing's private source bundle.
@@ -56,6 +67,7 @@ async function resolveAuthorizedBundle({ id, user }) {
   const isAdmin = String(user.role || "").toLowerCase() === "admin";
   const isBuyer = Boolean(purchase && String(purchase.buyerId) === String(userId));
   const isFreeApproved = listing.pricingType === "free" && listing.status === "approved";
+  const studioPermitted = hasStudioUploadPermission(listing);
 
   if (!isOwner && !isAdmin && !isBuyer && !isFreeApproved) {
     return {
@@ -63,6 +75,16 @@ async function resolveAuthorizedBundle({ id, user }) {
       statusCode: 403,
       code: "ACCESS_DENIED",
       message: "Purchase or free claim required to access source code",
+    };
+  }
+
+  if (!isAdmin && !studioPermitted) {
+    return {
+      authorized: false,
+      statusCode: 403,
+      code: "STUDIO_PERMISSION_REQUIRED",
+      message:
+        "Admin approval is required before uploading or opening this project in VibeSite Studio",
     };
   }
 
@@ -155,6 +177,7 @@ async function importBundleIntoProjectService({
         versionId: String(version._id),
         licenceType,
         licenceKey,
+        studioUploadPermission: hasStudioUploadPermission(listing),
         importedAt: new Date().toISOString(),
       },
     }),

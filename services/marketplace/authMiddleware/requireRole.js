@@ -8,7 +8,7 @@ export function requireRole(...allowedRoles) {
       });
     }
 
-    const role = String(req.user.role || "").toLowerCase();
+    const role = String(req.user.role || "user").toLowerCase();
     if (!allowed.includes(role)) {
       return res.status(403).json({
         error: "Forbidden. Insufficient permissions.",

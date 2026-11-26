@@ -7,6 +7,8 @@ import {
 const moderateSchema = z.object({
   decision: z.enum(["approve", "reject"]),
   feedback: z.string().trim().max(2000).optional().default(""),
+  reason: z.string().trim().max(2000).optional().default(""),
+  studioUploadPermission: z.boolean().optional(),
   isFeatured: z.boolean().optional(),
   trendingScore: z.coerce.number().min(0).max(100000).optional(),
 });
@@ -42,7 +44,8 @@ export async function getModerationListings(req, res, next) {
       .sort({ createdAt: -1 })
       .populate({
         path: "activeVersionId",
-        select: "version changelog fileSizeBytes sha256 detectedFramework securityScan status createdAt",
+        select:
+          "version changelog fileSizeBytes sha256 detectedFramework securityScan status createdAt",
       })
       .lean();
 
@@ -79,25 +82,42 @@ export async function moderateListing(req, res, next) {
       });
     }
 
-    const { decision, feedback, isFeatured, trendingScore } = parsed.data;
+    const { decision, feedback, reason, studioUploadPermission, isFeatured, trendingScore } =
+      parsed.data;
+    const effectiveFeedback = (feedback || reason || "").trim();
     const reviewerId = resolveUserId(req.user);
 
-    if (decision === "reject" && !feedback.trim()) {
+    if (decision === "reject" && !effectiveFeedback) {
       return res.status(400).json({
         success: false,
         error: {
           code: "FEEDBACK_REQUIRED",
-          message: "Please provide feedback when rejecting a listing",
+          message: "Please provide feedback or a reason when rejecting a listing",
         },
       });
     }
 
-    const nextStatus = decision === "approve" ? "approved" : "rejected";
+    const isApproved = decision === "approve";
+    const nextStatus = isApproved ? "approved" : "rejected";
+    const grantedStudioPermission =
+      typeof studioUploadPermission === "boolean" ? studioUploadPermission : isApproved;
+
+    const existingModeration =
+      listing.moderation && typeof listing.moderation.toObject === "function"
+        ? listing.moderation.toObject()
+        : listing.moderation || {};
+
     listing.status = nextStatus;
     listing.moderation = {
+      ...existingModeration,
       reviewedBy: reviewerId || null,
       reviewedAt: new Date(),
-      feedback: decision === "approve" ? feedback || "Approved for marketplace" : feedback,
+      studioUploadPermission: grantedStudioPermission,
+      feedback:
+        effectiveFeedback ||
+        (isApproved
+          ? "Approved by admin — VibeSite Studio upload permission granted."
+          : "Rejected by admin."),
     };
 
     if (typeof isFeatured === "boolean") {
@@ -117,6 +137,7 @@ export async function moderateListing(req, res, next) {
 
     return res.json({
       success: true,
+      studioUploadPermission: grantedStudioPermission,
       listing,
     });
   } catch (err) {

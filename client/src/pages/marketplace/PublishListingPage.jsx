@@ -188,11 +188,9 @@ export default function PublishListingPage() {
       setAiReview(review);
 
       setMessage(
-        review?.permissionGranted
-          ? "AI granted permission and approved your listing! Redirecting to Seller Dashboard..."
-          : "Listing processed with AI review notes. Redirecting to Seller Dashboard..."
+        "AI review completed with suggestions & metrics! Sent for Admin review to grant VibeSite Studio permission. Redirecting..."
       );
-      setTimeout(() => navigate("/marketplace/seller"), 1800);
+      setTimeout(() => navigate("/marketplace/seller"), 2200);
     } catch (err) {
       setErrMsg(formatApiError(err));
       setAiFixes(extractAiFixes(err));
@@ -204,6 +202,16 @@ export default function PublishListingPage() {
   const suggestions = Array.isArray(aiReview?.suggestions || aiReview?.fixes)
     ? aiReview.suggestions || aiReview.fixes
     : [];
+
+  const accuracyScore =
+    aiReview?.accuracyScore ??
+    (aiReview?.correctionRate !== undefined
+      ? Math.max(0, 100 - Number(aiReview.correctionRate))
+      : null);
+
+  const correctionRate =
+    aiReview?.correctionRate ??
+    (accuracyScore !== null ? Math.max(0, 100 - Number(accuracyScore)) : null);
 
   return (
     <div className="min-h-screen bg-[#040404] text-white px-6 py-10">
@@ -219,7 +227,7 @@ export default function PublishListingPage() {
           <div>
             <h1 className="text-2xl font-bold">Publish a Marketplace Project</h1>
             <p className="text-sm text-white/60 mt-1">
-              Upload a safe `.zip` archive or export directly from VibeSite Studio.
+              AI analyzes accuracy, correction rate, and suggestions first; an admin grants final VibeSite Studio upload permission.
             </p>
           </div>
 
@@ -442,25 +450,51 @@ export default function PublishListingPage() {
             )}
 
             {aiReview && (
-              <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-sm space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-sm space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold text-indigo-200 flex items-center gap-2">
                     <Sparkles className="w-4 h-4 shrink-0" />
-                    <span>
-                      {aiReview.permissionGranted
-                        ? "AI Permission Granted"
-                        : "AI Permission Denied / Changes Needed"}
-                    </span>
+                    <span>AI Review Summary (Awaiting Admin Studio Permission)</span>
                   </div>
                   {aiReview.status && (
-                    <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-white/80">
-                      Status: {aiReview.status}
+                    <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-white/80 capitalize">
+                      Status: {String(aiReview.status).replace(/_/g, " ")}
                     </span>
                   )}
                 </div>
+
+                {(accuracyScore !== null ||
+                  correctionRate !== null ||
+                  aiReview.studioPermissionRecommendation) && (
+                  <div className="flex flex-wrap gap-3 text-xs text-indigo-100">
+                    {accuracyScore !== null && (
+                      <span className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10">
+                        Accuracy: <strong>{accuracyScore}%</strong>
+                      </span>
+                    )}
+                    {correctionRate !== null && (
+                      <span className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10">
+                        Correction Rate: <strong>{correctionRate}%</strong>
+                      </span>
+                    )}
+                    {aiReview.studioPermissionRecommendation && (
+                      <span className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 capitalize">
+                        Admin Signal:{" "}
+                        <strong>
+                          {String(aiReview.studioPermissionRecommendation).replace(
+                            /_/g,
+                            " "
+                          )}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {aiReview.feedback && (
                   <p className="text-white/80 text-xs">{aiReview.feedback}</p>
                 )}
+
                 {suggestions.length > 0 && (
                   <div className="pt-1">
                     <div className="text-xs font-medium text-indigo-200 mb-1">

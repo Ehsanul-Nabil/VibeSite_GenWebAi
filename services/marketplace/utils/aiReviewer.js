@@ -39,7 +39,20 @@ function extractJsonObject(rawText) {
   }
 }
 
-async function callNemotronReview({ inspection, metadata, hardBlockers, suggestions }) {
+function clampScore(value, fallback) {
+  const num = Number(value);
+  if (Number.isNaN(num)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+async function callNemotronReview({
+  inspection,
+  metadata,
+  hardBlockers,
+  suggestions,
+  baseAccuracyScore,
+  baseCorrectionRate,
+}) {
   const apiKey = process.env.OPENROUTER_API_KEY || process.env.NEMOTRON_API_KEY;
   if (!apiKey) {
     return null;
@@ -53,12 +66,12 @@ async function callNemotronReview({ inspection, metadata, hardBlockers, suggesti
   const model = process.env.NEMOTRON_MODEL || DEFAULT_MODEL;
 
   const systemPrompt = [
-    "You are an automated Marketplace Project Reviewer agent.",
-    "Review the seller's project archive inspection and listing metadata.",
+    "You are an AI Project Reviewer assistant helping both a seller and a marketplace admin.",
+    "Evaluate the project archive inspection and listing metadata.",
     "Respond ONLY with a valid JSON object (no markdown fences) containing:",
-    '{ "permission": "grant" | "deny", "reasons": string[], "suggestions": string[], "summary": string }',
-    "Deny permission if there are security risks, secrets, missing/broken project structure, or misleading metadata.",
-    "Provide specific, actionable modification suggestions for the seller.",
+    '{ "accuracyScore": number (0-100), "correctionRate": number (0-100), "studioPermissionRecommendation": "grant_recommended" | "changes_recommended", "reasons": string[], "suggestions": string[], "summary": string }',
+    "Do NOT grant final studio permission yourself—an admin makes the final decision.",
+    "Give clear, practical modification suggestions for the seller and concise notes for the admin.",
   ].join(" ");
 
   const userPrompt = JSON.stringify({
@@ -79,6 +92,10 @@ async function callNemotronReview({ inspection, metadata, hardBlockers, suggesti
       pricingType: metadata.pricingType || "free",
       priceAmount: metadata.priceAmount || 0,
       techStack: metadata.techStack || [],
+    },
+    heuristicMetrics: {
+      accuracyScore: baseAccuracyScore,
+      correctionRate: baseCorrectionRate,
     },
     preCheckBlockers: hardBlockers,
     preCheckSuggestions: suggestions,
@@ -115,9 +132,12 @@ const ReviewState = Annotation.Root({
   submitForApproval: Annotation(),
   hardBlockers: Annotation(),
   suggestions: Annotation(),
+  baseAccuracyScore: Annotation(),
+  baseCorrectionRate: Annotation(),
   llmResult: Annotation(),
-  approved: Annotation(),
-  permissionGranted: Annotation(),
+  accuracyScore: Annotation(),
+  correctionRate: Annotation(),
+  studioPermissionRecommendation: Annotation(),
   status: Annotation(),
   reasons: Annotation(),
   feedback: Annotation(),
@@ -132,6 +152,7 @@ function inspectAndGuardNode(state) {
 
   const hardBlockers = [];
   const suggestions = [];
+  let penalty = 0;
 
   const hasSecret = warnings.some((w) => String(w).startsWith("Potential "));
   const hasEnv = warnings.some((w) =>
@@ -139,28 +160,42 @@ function inspectAndGuardNode(state) {
   );
 
   if (hasSecret) {
-    hardBlockers.push("Hardcoded secret or credential detected in project archive.");
+    hardBlockers.push("Potential secret or credential detected in project archive.");
     suggestions.push("Remove secret keys/tokens from files and move them to environment variables.");
+    penalty += 35;
   }
   if (hasEnv) {
     hardBlockers.push("Non-example .env file found in project archive.");
     suggestions.push("Remove .env from the ZIP bundle and include a .env.example file instead.");
+    penalty += 20;
   }
   if (fileCount === 0) {
     hardBlockers.push("Archive contains zero project files after filtering build/dependency folders.");
     suggestions.push("Include your project source files inside the ZIP archive.");
+    penalty += 40;
   }
   if ((metadata.shortSummary || "").trim().length < 20) {
     suggestions.push("Expand Short Summary to at least 20 characters for clearer catalog cards.");
+    penalty += 10;
   }
   if ((metadata.description || "").trim().length < 30) {
     suggestions.push("Expand Description to at least 30 characters with setup and feature details.");
+    penalty += 15;
   }
   if (techStack.length === 0) {
     suggestions.push("Add tags or tech stack items (e.g., React, Express, MongoDB) for searchability.");
+    penalty += 10;
   }
 
-  return { hardBlockers, suggestions };
+  const baseAccuracyScore = clampScore(100 - penalty, 50);
+  const baseCorrectionRate = clampScore(100 - baseAccuracyScore, 50);
+
+  return {
+    hardBlockers,
+    suggestions,
+    baseAccuracyScore,
+    baseCorrectionRate,
+  };
 }
 
 async function nemotronAgentReviewNode(state) {
@@ -170,6 +205,8 @@ async function nemotronAgentReviewNode(state) {
       metadata: state.metadata || {},
       hardBlockers: state.hardBlockers || [],
       suggestions: state.suggestions || [],
+      baseAccuracyScore: state.baseAccuracyScore,
+      baseCorrectionRate: state.baseCorrectionRate,
     });
     return { llmResult };
   } catch {
@@ -191,33 +228,40 @@ function finalizePermissionNode(state) {
   const suggestions = Array.from(new Set([...baseSuggestions, ...llmSuggestions]));
   const reasons = Array.from(new Set([...hardBlockers, ...llmReasons]));
 
-  const llmDenied =
-    llm?.permission === "deny" || llm?.approved === false;
-  const llmGranted =
-    llm?.permission === "grant" || llm?.approved === true;
+  const accuracyScore = clampScore(
+    llm?.accuracyScore ?? llm?.accuracy,
+    state.baseAccuracyScore ?? 75
+  );
+  const correctionRate = clampScore(
+    llm?.correctionRate ?? (llm?.accuracyScore !== undefined ? 100 - accuracyScore : undefined),
+    100 - accuracyScore
+  );
 
-  const permissionGranted =
-    hardBlockers.length === 0 && !llmDenied && (llmGranted || true);
-  const approved = submitForApproval && permissionGranted;
-  const status = !submitForApproval
-    ? "draft"
-    : approved
-    ? "approved"
-    : "rejected";
+  const hasIssues = hardBlockers.length > 0 || suggestions.length > 0 || correctionRate >= 35;
+  const studioPermissionRecommendation =
+    llm?.studioPermissionRecommendation === "grant_recommended" && hardBlockers.length === 0
+      ? "grant_recommended"
+      : llm?.studioPermissionRecommendation === "changes_recommended"
+      ? "changes_recommended"
+      : hasIssues
+      ? "changes_recommended"
+      : "grant_recommended";
 
-  if (!permissionGranted && reasons.length === 0) {
-    reasons.push("Project requires modifications before approval permission can be granted.");
-  }
+  // Seller submission enters pending_approval so an admin reviews and grants VibeSite Studio permission
+  const status = submitForApproval ? "pending_approval" : "draft";
 
   const feedback =
     llm?.summary ||
-    (approved
-      ? `Permission granted by Nemotron LangGraph reviewer (${state.inspection?.detectedFramework || "Project"}).`
-      : reasons.join(" "));
+    `AI Accuracy: ${accuracyScore}% | Correction Rate: ${correctionRate}% — ${
+      studioPermissionRecommendation === "grant_recommended"
+        ? "Ready for admin review to grant VibeSite Studio permission."
+        : "Modifications suggested before/during admin review."
+    }`;
 
   return {
-    permissionGranted,
-    approved,
+    accuracyScore,
+    correctionRate,
+    studioPermissionRecommendation,
     status,
     reasons,
     suggestions,
@@ -246,17 +290,21 @@ export async function evaluateListingWithAi({
     submitForApproval,
     hardBlockers: [],
     suggestions: [],
+    baseAccuracyScore: 80,
+    baseCorrectionRate: 20,
     llmResult: null,
-    approved: false,
-    permissionGranted: false,
-    status: submitForApproval ? "rejected" : "draft",
+    accuracyScore: 80,
+    correctionRate: 20,
+    studioPermissionRecommendation: "changes_recommended",
+    status: submitForApproval ? "pending_approval" : "draft",
     reasons: [],
     feedback: "",
   });
 
   return {
-    approved: finalState.approved,
-    permissionGranted: finalState.permissionGranted,
+    accuracyScore: finalState.accuracyScore,
+    correctionRate: finalState.correctionRate,
+    studioPermissionRecommendation: finalState.studioPermissionRecommendation,
     status: finalState.status,
     model: process.env.NEMOTRON_MODEL || DEFAULT_MODEL,
     reasons: finalState.reasons,

@@ -1,5 +1,7 @@
 import jwt from "jsonwebtoken";
 
+const JWT_SECRET = process.env.JWT_SECRET || "fallback_secret";
+
 export function authMiddleware(req, res, next) {
   const token = req.cookies?.token;
 
@@ -10,10 +12,13 @@ export function authMiddleware(req, res, next) {
   }
 
   try {
-    console.log("kfkfkfjk")
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    console.log(decoded)
-    req.user = decoded;
+    console.log("hiiejijidiid")
+    console.log(JWT_SECRET)
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = {
+      ...decoded,
+      role: decoded.role || "user",
+    };
     return next();
   } catch (error) {
     return res.status(401).json({

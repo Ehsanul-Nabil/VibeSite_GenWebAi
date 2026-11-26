@@ -7,6 +7,7 @@ import {
   MarketplaceProjectVersion,
   MarketplacePurchase,
 } from "../models/index.js";
+import { evaluateListingWithAi } from "../utils/aiReviewer.js";
 
 const MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
 const IGNORED_SEGMENTS = ["node_modules", ".git", ".next", "dist", "build", ".turbo"];
@@ -188,6 +189,36 @@ async function persistBundleVersion({ sellerId, listingSlug, versionTag, buffer 
   };
 }
 
+function buildUpdatedModeration(listing, aiReview, { resetStudioPermission = false } = {}) {
+  const existing =
+    listing.moderation && typeof listing.moderation.toObject === "function"
+      ? listing.moderation.toObject()
+      : listing.moderation || {};
+  const suggestions = Array.isArray(aiReview?.suggestions) ? aiReview.suggestions : [];
+  const suggestionText = suggestions.length
+    ? ` Suggestions: ${suggestions.join("; ")}`
+    : "";
+
+  return {
+    ...existing,
+    reviewedBy: null,
+    reviewedAt: new Date(),
+    studioUploadPermission: resetStudioPermission
+      ? false
+      : Boolean(existing.studioUploadPermission),
+    feedback: `${aiReview?.feedback || ""}${suggestionText}`.trim(),
+    aiReview: {
+      accuracyScore: aiReview?.accuracyScore ?? existing.aiReview?.accuracyScore ?? 0,
+      correctionRate: aiReview?.correctionRate ?? existing.aiReview?.correctionRate ?? 0,
+      studioPermissionRecommendation:
+        aiReview?.studioPermissionRecommendation || "changes_recommended",
+      suggestions,
+      reasons: Array.isArray(aiReview?.reasons) ? aiReview.reasons : [],
+      model: aiReview?.model || existing.aiReview?.model || "",
+    },
+  };
+}
+
 // GET /seller/dashboard — Seller stats, status counts, filtered listings, and recent sales
 export async function getSellerDashboard(req, res, next) {
   try {
@@ -324,27 +355,56 @@ export async function updateSellerListing(req, res, next) {
       listing.priceAmount = 0;
     }
 
+    let resetStudioPermission = false;
+
     // Handle explicit status transitions or resubmission after rejection/draft
     if (data.status) {
       if (data.status === "pending_approval") {
         listing.status = "pending_approval";
-      } else if (data.status === "draft" && listing.status !== "approved") {
+        resetStudioPermission = true;
+      } else if (data.status === "draft") {
         listing.status = "draft";
+        resetStudioPermission = true;
       } else if (data.status === "archived") {
         listing.status = "archived";
       }
     } else if (data.submitForApproval === true) {
       listing.status = "pending_approval";
-    } else if (listing.status === "rejected") {
-      // Editing a rejected listing moves it back to draft until explicitly resubmitted
+      resetStudioPermission = true;
+    } else if (listing.status === "rejected" || listing.status === "approved") {
       listing.status = "draft";
+      resetStudioPermission = true;
     }
+
+    const aiReview = await evaluateListingWithAi({
+      inspection: {
+        fileCount: 1,
+        detectedFramework: listing.detectedFramework || "Web Project",
+        techStack: listing.techStack || [],
+        warnings: listing.securityScan?.warnings || [],
+      },
+      metadata: {
+        title: listing.title,
+        shortSummary: listing.shortSummary,
+        description: listing.description,
+        category: listing.category,
+        pricingType: listing.pricingType,
+        priceAmount: listing.priceAmount,
+        techStack: listing.techStack || [],
+      },
+      submitForApproval: listing.status === "pending_approval",
+    });
+
+    listing.moderation = buildUpdatedModeration(listing, aiReview, {
+      resetStudioPermission,
+    });
 
     await listing.save();
 
     return res.json({
       success: true,
       listing,
+      aiReview,
     });
   } catch (err) {
     return next(err);
@@ -416,10 +476,12 @@ export async function publishNewVersion(req, res, next) {
     const sellerId = String(listing.sellerId);
     let buffer = req.file?.buffer || null;
     let warnings = [];
+    let fileCount = 0;
 
     if (buffer) {
       const scan = await scanZipForVersion(buffer);
       warnings = scan.warnings;
+      fileCount = scan.fileCount;
     } else if (listing.publishMethod === "studio_project" && listing.sourceStudioProjectId) {
       buffer = await exportFromLinkedStudioProject(
         listing.sourceStudioProjectId,
@@ -434,6 +496,7 @@ export async function publishNewVersion(req, res, next) {
       }
       const scan = await scanZipForVersion(buffer);
       warnings = scan.warnings;
+      fileCount = scan.fileCount;
     } else {
       return res.status(400).json({
         success: false,
@@ -451,6 +514,25 @@ export async function publishNewVersion(req, res, next) {
       buffer,
     });
 
+    const aiReview = await evaluateListingWithAi({
+      inspection: {
+        fileCount,
+        detectedFramework: listing.detectedFramework || "Web Project",
+        techStack: listing.techStack || [],
+        warnings,
+      },
+      metadata: {
+        title: listing.title,
+        shortSummary: listing.shortSummary,
+        description: listing.description,
+        category: listing.category,
+        pricingType: listing.pricingType,
+        priceAmount: listing.priceAmount,
+        techStack: listing.techStack || [],
+      },
+      submitForApproval: parsed.data.submitForApproval,
+    });
+
     const versionStatus = parsed.data.submitForApproval ? "pending_approval" : "draft";
 
     const createdVersion = await MarketplaceProjectVersion.create({
@@ -464,7 +546,7 @@ export async function publishNewVersion(req, res, next) {
       detectedFramework: listing.detectedFramework,
       detectedStack: listing.techStack,
       securityScan: {
-        passed: true,
+        passed: !warnings.some((w) => String(w).startsWith("Potential ")),
         warnings,
         scannedAt: new Date(),
       },
@@ -474,6 +556,9 @@ export async function publishNewVersion(req, res, next) {
     listing.activeVersionId = createdVersion._id;
     if (parsed.data.submitForApproval) {
       listing.status = "pending_approval";
+      listing.moderation = buildUpdatedModeration(listing, aiReview, {
+        resetStudioPermission: true,
+      });
     }
     await listing.save();
 
@@ -484,6 +569,7 @@ export async function publishNewVersion(req, res, next) {
       version: safeVersion,
       listing,
       warnings,
+      aiReview,
     });
   } catch (err) {
     return next(err);

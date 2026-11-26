@@ -6,6 +6,10 @@
 //   MarketplaceListing,
 //   MarketplaceProjectVersion,
 // } from "../models/index.js";
+// import {
+//   evaluateListingWithAi,
+//   resolvePublishError,
+// } from "../utils/aiReviewer.js";
 
 // const MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024; // 200 MB
 // const MAX_READ_BYTES = 256 * 1024; // 256 KB per inspected file
@@ -68,17 +72,49 @@
 //   submitForApproval: z.boolean().optional().default(true),
 // });
 
-// function handleControllerError(err, res, next) {
+// function buildModerationPayload(aiReview) {
+//   const suggestions = Array.isArray(aiReview?.suggestions) ? aiReview.suggestions : [];
+//   const suggestionText = suggestions.length
+//     ? ` Suggestions: ${suggestions.join("; ")}`
+//     : "";
+
+//   return {
+//     reviewedBy: null,
+//     reviewedAt: new Date(),
+//     feedback: `${aiReview?.feedback || ""}${suggestionText}`.trim(),
+//     aiReview: {
+//       accuracyScore: aiReview?.accuracyScore ?? 0,
+//       correctionRate: aiReview?.correctionRate ?? 0,
+//       studioPermissionRecommendation:
+//         aiReview?.studioPermissionRecommendation || "changes_recommended",
+//       suggestions,
+//       reasons: Array.isArray(aiReview?.reasons) ? aiReview.reasons : [],
+//       model: aiReview?.model || "",
+//     },
+//   };
+// }
+
+// async function handleControllerError(err, res, next) {
+//   const resolution = await resolvePublishError({
+//     stage: "controller",
+//     err,
+//   });
+
 //   console.error("[Marketplace Publish Error]:", err);
+//   console.error("[Marketplace AI Error Resolution]:", resolution.fixes);
+
 //   if (typeof next === "function") {
+//     err.aiResolution = resolution;
 //     return next(err);
 //   }
+
 //   const status = err?.statusCode || err?.status || 500;
 //   return res.status(status).json({
 //     success: false,
 //     error: {
 //       code: err?.code || "INTERNAL_ERROR",
 //       message: err?.message || "Internal server error",
+//       resolution,
 //     },
 //   });
 // }
@@ -479,12 +515,19 @@
 
 //     const parsed = publishMetadataSchema.safeParse(normalizePublishMetadata(restBody));
 //     if (!parsed.success) {
+//       const flattened = parsed.error.flatten();
+//       const resolution = await resolvePublishError({
+//         stage: "validation",
+//         err: { code: "VALIDATION_ERROR", message: "Invalid listing details" },
+//         context: { fieldErrors: flattened.fieldErrors },
+//       });
 //       return res.status(400).json({
 //         success: false,
 //         error: {
 //           code: "VALIDATION_ERROR",
 //           message: "Invalid listing details",
-//           details: parsed.error.flatten(),
+//           details: flattened,
+//           resolution,
 //         },
 //       });
 //     }
@@ -503,6 +546,16 @@
 //     }
 
 //     const inspection = await inspectZipArchive(bundleBuffer);
+//     const effectiveTechStack = parsed.data.techStack.length
+//       ? parsed.data.techStack
+//       : inspection.techStack;
+
+//     const aiReview = await evaluateListingWithAi({
+//       inspection,
+//       metadata: { ...parsed.data, techStack: effectiveTechStack },
+//       submitForApproval: parsed.data.submitForApproval,
+//     });
+
 //     const slug = buildSlug(parsed.data.title);
 //     const stored = await storePrivateBundle({
 //       sellerId: userId,
@@ -510,8 +563,6 @@
 //       version: parsed.data.version,
 //       buffer: bundleBuffer,
 //     });
-
-//     const initialStatus = parsed.data.submitForApproval ? "pending_approval" : "draft";
 
 //     const listing = await MarketplaceListing.create({
 //       sellerId: userId,
@@ -526,7 +577,7 @@
 //       setupInstructionsMd: parsed.data.setupInstructionsMd,
 //       category: parsed.data.category,
 //       detectedFramework: inspection.detectedFramework,
-//       techStack: parsed.data.techStack.length ? parsed.data.techStack : inspection.techStack,
+//       techStack: effectiveTechStack,
 //       features: parsed.data.features,
 //       requirements: parsed.data.requirements,
 //       pricingType: parsed.data.pricingType,
@@ -536,7 +587,8 @@
 //       demoUrl: parsed.data.demoUrl,
 //       thumbnailUrl: parsed.data.thumbnailUrl,
 //       screenshots: parsed.data.screenshots,
-//       status: initialStatus,
+//       status: aiReview.status,
+//       moderation: buildModerationPayload(aiReview),
 //     });
 
 //     const versionDoc = await MarketplaceProjectVersion.create({
@@ -554,7 +606,7 @@
 //         warnings: inspection.warnings,
 //         scannedAt: new Date(),
 //       },
-//       status: initialStatus,
+//       status: aiReview.status,
 //     });
 
 //     listing.activeVersionId = versionDoc._id;
@@ -567,6 +619,7 @@
 //       listing,
 //       version: safeVersion,
 //       warnings: inspection.warnings,
+//       aiReview,
 //     });
 //   } catch (err) {
 //     return handleControllerError(err, res, next);
@@ -619,12 +672,19 @@
 
 //     const parsed = publishMetadataSchema.safeParse(normalizePublishMetadata(rawMeta));
 //     if (!parsed.success) {
+//       const flattened = parsed.error.flatten();
+//       const resolution = await resolvePublishError({
+//         stage: "validation",
+//         err: { code: "VALIDATION_ERROR", message: "Invalid listing details" },
+//         context: { fieldErrors: flattened.fieldErrors },
+//       });
 //       return res.status(400).json({
 //         success: false,
 //         error: {
 //           code: "VALIDATION_ERROR",
 //           message: "Invalid listing details",
-//           details: parsed.error.flatten(),
+//           details: flattened,
+//           resolution,
 //         },
 //       });
 //     }
@@ -654,6 +714,16 @@
 //     }
 
 //     const inspection = await inspectZipArchive(bundleBuffer);
+//     const effectiveTechStack = parsed.data.techStack.length
+//       ? parsed.data.techStack
+//       : inspection.techStack;
+
+//     const aiReview = await evaluateListingWithAi({
+//       inspection,
+//       metadata: { ...parsed.data, techStack: effectiveTechStack },
+//       submitForApproval: parsed.data.submitForApproval,
+//     });
+
 //     const slug = buildSlug(parsed.data.title);
 //     const stored = await storePrivateBundle({
 //       sellerId: userId,
@@ -661,8 +731,6 @@
 //       version: parsed.data.version,
 //       buffer: bundleBuffer,
 //     });
-
-//     const initialStatus = parsed.data.submitForApproval ? "pending_approval" : "draft";
 
 //     const listing = await MarketplaceListing.create({
 //       sellerId: userId,
@@ -677,7 +745,7 @@
 //       setupInstructionsMd: parsed.data.setupInstructionsMd,
 //       category: parsed.data.category,
 //       detectedFramework: inspection.detectedFramework,
-//       techStack: parsed.data.techStack.length ? parsed.data.techStack : inspection.techStack,
+//       techStack: effectiveTechStack,
 //       features: parsed.data.features,
 //       requirements: parsed.data.requirements,
 //       pricingType: parsed.data.pricingType,
@@ -687,7 +755,8 @@
 //       demoUrl: parsed.data.demoUrl,
 //       thumbnailUrl: parsed.data.thumbnailUrl,
 //       screenshots: parsed.data.screenshots,
-//       status: initialStatus,
+//       status: aiReview.status,
+//       moderation: buildModerationPayload(aiReview),
 //     });
 
 //     const versionDoc = await MarketplaceProjectVersion.create({
@@ -705,7 +774,7 @@
 //         warnings: inspection.warnings,
 //         scannedAt: new Date(),
 //       },
-//       status: initialStatus,
+//       status: aiReview.status,
 //     });
 
 //     listing.activeVersionId = versionDoc._id;
@@ -718,6 +787,7 @@
 //       listing,
 //       version: safeVersion,
 //       warnings: inspection.warnings,
+//       aiReview,
 //     });
 //   } catch (err) {
 //     return handleControllerError(err, res, next);
@@ -740,6 +810,7 @@ import {
 
 const MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024; // 200 MB
 const MAX_READ_BYTES = 256 * 1024; // 256 KB per inspected file
+const MAX_STORED_FILES = 250;
 const IGNORED_PATH_SEGMENTS = ["node_modules", ".git", ".next", "dist", "build", ".turbo"];
 
 const SECRET_RULES = [
@@ -762,6 +833,8 @@ const publishMetadataSchema = z.object({
   description: z.string().trim().min(10).max(20000),
   readmeMd: z.string().max(50000).optional().default(""),
   setupInstructionsMd: z.string().max(20000).optional().default(""),
+  setupCommands: z.array(z.string().trim().min(1)).max(20).optional().default([]),
+  builtWith: z.array(z.string().trim().min(1)).max(25).optional().default([]),
   category: z.enum([
     "websites",
     "saas",
@@ -798,6 +871,65 @@ const publishMetadataSchema = z.object({
   changelog: z.string().trim().max(5000).optional().default(""),
   submitForApproval: z.boolean().optional().default(true),
 });
+
+function buildDefaultSetupCommands({ detectedFramework, techStack, packageJson }) {
+  const scripts = packageJson?.scripts || {};
+  const commands = ["npm ci"];
+
+  if (scripts.dev) {
+    commands.push("npm run dev");
+  }
+  if (scripts.build) {
+    commands.push("npm run build");
+  }
+  if (scripts.start) {
+    commands.push("npm start");
+  } else if (!scripts.dev && (detectedFramework === "Next.js" || techStack.includes("React"))) {
+    commands.push("npm run dev");
+  }
+  if (scripts.test) {
+    commands.push("npm test");
+  }
+
+  return Array.from(new Set(commands));
+}
+
+function buildModerationPayload(aiReview, inspection) {
+  const suggestions = Array.isArray(aiReview?.suggestions) ? aiReview.suggestions : [];
+  const suggestionText = suggestions.length
+    ? ` Suggestions: ${suggestions.join("; ")}`
+    : "";
+
+  const accuracyScore = Number(aiReview?.accuracyScore ?? 0);
+  const reviewScore = Number.isFinite(accuracyScore)
+    ? Math.max(0, Math.min(100, Math.round(accuracyScore)))
+    : 0;
+
+  return {
+    reviewedBy: null,
+    reviewedAt: new Date(),
+    feedback: `${aiReview?.feedback || ""}${suggestionText}`.trim(),
+    fullReport: `${aiReview?.feedback || ""}${suggestionText}`.trim(),
+    reviewScore,
+    studioPermissionGranted: false,
+    studioAccessStatus: "pending",
+    archiveSummary: {
+      fileCount: inspection?.fileCount ?? 0,
+      files: inspection?.files ?? [],
+      flaggedFiles: inspection?.flaggedFiles ?? [],
+      detectedFramework: inspection?.detectedFramework || "Web Project",
+    },
+    aiReview: {
+      accuracyScore: reviewScore,
+      correctionRate: aiReview?.correctionRate ?? 0,
+      studioPermissionRecommendation:
+        aiReview?.studioPermissionRecommendation || "changes_recommended",
+      suggestions,
+      reasons: Array.isArray(aiReview?.reasons) ? aiReview.reasons : [],
+      model: aiReview?.model || "",
+    },
+  };
+}
 
 async function handleControllerError(err, res, next) {
   const resolution = await resolvePublishError({
@@ -849,6 +981,8 @@ function normalizePublishMetadata(rawMeta) {
   const meta = rawMeta && typeof rawMeta === "object" ? rawMeta : {};
   const parsedTags = parseStringList(meta.tags);
   const parsedTechStack = parseStringList(meta.techStack);
+  const parsedBuiltWith = parseStringList(meta.builtWith);
+  const parsedSetupCommands = parseStringList(meta.setupCommands);
   const rawCategory = typeof meta.category === "string" ? meta.category.trim() : "";
 
   return {
@@ -859,6 +993,8 @@ function normalizePublishMetadata(rawMeta) {
         ? meta.priceAmount
         : meta.price ?? 0,
     techStack: parsedTechStack.length > 0 ? parsedTechStack : parsedTags,
+    builtWith: parsedBuiltWith,
+    setupCommands: parsedSetupCommands,
   };
 }
 
@@ -894,7 +1030,6 @@ function normalizeArchiveEntryPath(rawName) {
 }
 
 function isSymlinkEntry(entry) {
-  // Unix mode in externalFileAttributes upper 16 bits; symlink is 0o120000
   const unixMode = (entry.externalFileAttributes >>> 16) & 0o170000;
   return unixMode === 0o120000;
 }
@@ -910,6 +1045,7 @@ function inspectZipArchive(buffer) {
 
       let uncompressedTotal = 0;
       const fileList = [];
+      const flaggedFiles = new Set();
       const warnings = [];
       let packageJson = null;
       let readmeExcerpt = "";
@@ -963,6 +1099,7 @@ function inspectZipArchive(buffer) {
 
         const baseName = path.posix.basename(safePath);
         if (/^\.env(\..+)?$/i.test(baseName) && !/\.example$/i.test(baseName)) {
+          flaggedFiles.add(safePath);
           warnings.push(`Environment file detected in archive: ${safePath}`);
         }
 
@@ -998,6 +1135,7 @@ function inspectZipArchive(buffer) {
 
             for (const rule of SECRET_RULES) {
               if (rule.regex.test(text)) {
+                flaggedFiles.add(safePath);
                 warnings.push(`Potential ${rule.label} detected in ${safePath}`);
               }
             }
@@ -1006,6 +1144,7 @@ function inspectZipArchive(buffer) {
               try {
                 packageJson = JSON.parse(text);
               } catch {
+                flaggedFiles.add(safePath);
                 warnings.push(`Invalid JSON in ${safePath}`);
               }
             } else if (/^readme\.md$/i.test(baseName) && !readmeExcerpt) {
@@ -1026,7 +1165,9 @@ function inspectZipArchive(buffer) {
         const detected = detectFramework(fileList, packageJson);
         resolve({
           fileCount: fileList.length,
+          files: fileList.slice(0, MAX_STORED_FILES),
           sampleFiles: fileList.slice(0, 100),
+          flaggedFiles: Array.from(flaggedFiles),
           packageJson,
           readmeExcerpt,
           warnings,
@@ -1205,6 +1346,68 @@ async function storePrivateBundle({ sellerId, listingSlug, version, buffer }) {
   };
 }
 
+function buildListingDocument({
+  userId,
+  user,
+  publishMethod,
+  sourceStudioProjectId,
+  githubSource,
+  parsedData,
+  inspection,
+  effectiveTechStack,
+  aiReview,
+  slug,
+}) {
+  const effectiveBuiltWith = parsedData.builtWith.length
+    ? parsedData.builtWith
+    : Array.from(
+        new Set([
+          publishMethod === "studio_project" ? "VibeSite Studio" : null,
+          inspection.detectedFramework,
+        ].filter(Boolean))
+      );
+
+  const effectiveSetupCommands = parsedData.setupCommands.length
+    ? parsedData.setupCommands
+    : buildDefaultSetupCommands({
+        detectedFramework: inspection.detectedFramework,
+        techStack: effectiveTechStack,
+        packageJson: inspection.packageJson,
+      });
+
+  return {
+    sellerId: userId,
+    sellerName: user?.name || user?.username || user?.email || "",
+    publishMethod,
+    sourceStudioProjectId: sourceStudioProjectId || undefined,
+    githubSource,
+    title: parsedData.title,
+    slug,
+    shortSummary: parsedData.shortSummary,
+    description: parsedData.description,
+    readmeMd: parsedData.readmeMd,
+    setupInstructionsMd: parsedData.setupInstructionsMd,
+    setupCommands: effectiveSetupCommands,
+    category: parsedData.category,
+    detectedFramework: inspection.detectedFramework,
+    techStack: effectiveTechStack,
+    builtWith: effectiveBuiltWith,
+    features: parsedData.features,
+    requirements: parsedData.requirements,
+    pricingType: parsedData.pricingType,
+    priceAmount: parsedData.pricingType === "free" ? 0 : parsedData.priceAmount,
+    currency: parsedData.currency,
+    licenceType: parsedData.licenceType,
+    demoUrl: parsedData.demoUrl,
+    thumbnailUrl: parsedData.thumbnailUrl,
+    screenshots: parsedData.screenshots,
+    studioPermissionGranted: false,
+    studioAccessStatus: "pending",
+    status: aiReview.status,
+    moderation: buildModerationPayload(aiReview, inspection),
+  };
+}
+
 // METHOD 1: Publish directly from an existing VibeSite Studio project
 export async function publishFromStudio(req, res, next) {
   try {
@@ -1269,36 +1472,19 @@ export async function publishFromStudio(req, res, next) {
       buffer: bundleBuffer,
     });
 
-    const listing = await MarketplaceListing.create({
-      sellerId: userId,
-      sellerName: req.user?.name || req.user?.username || req.user?.email || "",
-      publishMethod: "studio_project",
-      sourceStudioProjectId: studioProjectId,
-      title: parsed.data.title,
-      slug,
-      shortSummary: parsed.data.shortSummary,
-      description: parsed.data.description,
-      readmeMd: parsed.data.readmeMd,
-      setupInstructionsMd: parsed.data.setupInstructionsMd,
-      category: parsed.data.category,
-      detectedFramework: inspection.detectedFramework,
-      techStack: effectiveTechStack,
-      features: parsed.data.features,
-      requirements: parsed.data.requirements,
-      pricingType: parsed.data.pricingType,
-      priceAmount: parsed.data.pricingType === "free" ? 0 : parsed.data.priceAmount,
-      currency: parsed.data.currency,
-      licenceType: parsed.data.licenceType,
-      demoUrl: parsed.data.demoUrl,
-      thumbnailUrl: parsed.data.thumbnailUrl,
-      screenshots: parsed.data.screenshots,
-      status: aiReview.status,
-      moderation: {
-        reviewedBy: null,
-        reviewedAt: new Date(),
-        feedback: aiReview.feedback,
-      },
-    });
+    const listing = await MarketplaceListing.create(
+      buildListingDocument({
+        userId,
+        user: req.user,
+        publishMethod: "studio_project",
+        sourceStudioProjectId: studioProjectId,
+        parsedData: parsed.data,
+        inspection,
+        effectiveTechStack,
+        aiReview,
+        slug,
+      })
+    );
 
     const versionDoc = await MarketplaceProjectVersion.create({
       listingId: listing._id,
@@ -1310,6 +1496,11 @@ export async function publishFromStudio(req, res, next) {
       sha256: stored.sha256,
       detectedFramework: inspection.detectedFramework,
       detectedStack: listing.techStack,
+      archiveManifest: {
+        fileCount: inspection.fileCount,
+        files: inspection.files,
+        flaggedFiles: inspection.flaggedFiles,
+      },
       securityScan: {
         passed: !inspection.warnings.some((w) => w.startsWith("Potential ")),
         warnings: inspection.warnings,
@@ -1327,6 +1518,13 @@ export async function publishFromStudio(req, res, next) {
       success: true,
       listing,
       version: safeVersion,
+      inspection: {
+        fileCount: inspection.fileCount,
+        files: inspection.files,
+        flaggedFiles: inspection.flaggedFiles,
+        detectedFramework: inspection.detectedFramework,
+        techStack: listing.techStack,
+      },
       warnings: inspection.warnings,
       aiReview,
     });
@@ -1358,6 +1556,8 @@ export async function inspectLocalArchive(req, res, next) {
       success: true,
       inspection: {
         fileCount: inspection.fileCount,
+        files: inspection.files,
+        flaggedFiles: inspection.flaggedFiles,
         detectedFramework: inspection.detectedFramework,
         suggestedCategory: inspection.suggestedCategory,
         techStack: inspection.techStack,
@@ -1441,36 +1641,19 @@ export async function publishFromLocal(req, res, next) {
       buffer: bundleBuffer,
     });
 
-    const listing = await MarketplaceListing.create({
-      sellerId: userId,
-      sellerName: req.user?.name || req.user?.username || req.user?.email || "",
-      publishMethod,
-      githubSource,
-      title: parsed.data.title,
-      slug,
-      shortSummary: parsed.data.shortSummary,
-      description: parsed.data.description,
-      readmeMd: parsed.data.readmeMd,
-      setupInstructionsMd: parsed.data.setupInstructionsMd,
-      category: parsed.data.category,
-      detectedFramework: inspection.detectedFramework,
-      techStack: effectiveTechStack,
-      features: parsed.data.features,
-      requirements: parsed.data.requirements,
-      pricingType: parsed.data.pricingType,
-      priceAmount: parsed.data.pricingType === "free" ? 0 : parsed.data.priceAmount,
-      currency: parsed.data.currency,
-      licenceType: parsed.data.licenceType,
-      demoUrl: parsed.data.demoUrl,
-      thumbnailUrl: parsed.data.thumbnailUrl,
-      screenshots: parsed.data.screenshots,
-      status: aiReview.status,
-      moderation: {
-        reviewedBy: null,
-        reviewedAt: new Date(),
-        feedback: aiReview.feedback,
-      },
-    });
+    const listing = await MarketplaceListing.create(
+      buildListingDocument({
+        userId,
+        user: req.user,
+        publishMethod,
+        githubSource,
+        parsedData: parsed.data,
+        inspection,
+        effectiveTechStack,
+        aiReview,
+        slug,
+      })
+    );
 
     const versionDoc = await MarketplaceProjectVersion.create({
       listingId: listing._id,
@@ -1482,6 +1665,11 @@ export async function publishFromLocal(req, res, next) {
       sha256: stored.sha256,
       detectedFramework: inspection.detectedFramework,
       detectedStack: listing.techStack,
+      archiveManifest: {
+        fileCount: inspection.fileCount,
+        files: inspection.files,
+        flaggedFiles: inspection.flaggedFiles,
+      },
       securityScan: {
         passed: !inspection.warnings.some((w) => w.startsWith("Potential ")),
         warnings: inspection.warnings,
@@ -1499,6 +1687,13 @@ export async function publishFromLocal(req, res, next) {
       success: true,
       listing,
       version: safeVersion,
+      inspection: {
+        fileCount: inspection.fileCount,
+        files: inspection.files,
+        flaggedFiles: inspection.flaggedFiles,
+        detectedFramework: inspection.detectedFramework,
+        techStack: listing.techStack,
+      },
       warnings: inspection.warnings,
       aiReview,
     });

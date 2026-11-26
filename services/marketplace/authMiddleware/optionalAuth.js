@@ -1,5 +1,7 @@
 import jwt from "jsonwebtoken";
 
+const JWT_SECRET = process.env.JWT_SECRET || "fallback_secret";
+
 export function optionalAuth(req, res, next) {
   req.user = null;
   const token = req.cookies?.token;
@@ -9,7 +11,11 @@ export function optionalAuth(req, res, next) {
   }
 
   try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = {
+      ...decoded,
+      role: decoded.role || "user",
+    };
   } catch {
     req.user = null;
   }

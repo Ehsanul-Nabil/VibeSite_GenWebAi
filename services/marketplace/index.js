@@ -1,4 +1,4 @@
-import dotenv from "dotenv";
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
@@ -6,50 +6,38 @@ import connectDB from "./config/db.js";
 import { optionalAuth } from "./authMiddleware/optionalAuth.js";
 import routes from "./routes/index.js";
 
-dotenv.config();
-
 const app = express();
-const port = Number(process.env.PORT) || 4005;
+
+const allowedOrigins = (process.env.ORIGINS || process.env.CLIENT_URL || "http://localhost:5173")
+  .split(",")
+  .map((origin) => origin.trim());
 
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || true,
+    origin: allowedOrigins,
     credentials: true,
   })
 );
+
 app.use(cookieParser());
 
-// Skip JSON parsing on multipart/form-data so multer can stream .zip uploads cleanly
+// Skip JSON/urlencoded parsing on multipart/form-data so multer can handle .zip uploads
 app.use((req, res, next) => {
   const contentType = req.headers["content-type"] || "";
   if (contentType.includes("multipart/form-data")) {
     return next();
   }
-  return express.json({ limit: "2mb" })(req, res, next);
+  return express.json({ limit: "2mb" })(req, res, (err) => {
+    if (err) return next(err);
+    return express.urlencoded({ extended: true })(req, res, next);
+  });
 });
 
-app.use((req, res, next) => {
-  const contentType = req.headers["content-type"] || "";
-  if (contentType.includes("multipart/form-data")) {
-    return next();
-  }
-  return express.urlencoded({ extended: true })(req, res, next);
-});
-
-// Optional gateway header check when INTERNAL_GATEWAY_SECRET is configured
+// Optional gateway header check when INTERNAL_GATEWAY_SECRET is set
 app.use((req, res, next) => {
   const expectedSecret = process.env.INTERNAL_GATEWAY_SECRET;
-  if (expectedSecret) {
-    const provided = req.headers["x-gateway-secret"];
-    if (provided !== expectedSecret) {
-      return res.status(403).json({
-        success: false,
-        error: {
-          code: "INVALID_GATEWAY_SECRET",
-          message: "Forbidden: invalid gateway secret",
-        },
-      });
-    }
+  if (expectedSecret && req.headers["x-gateway-secret"] !== expectedSecret) {
+    return res.status(403).json({ error: "Forbidden: invalid gateway secret" });
   }
   return next();
 });
@@ -59,47 +47,24 @@ app.use(optionalAuth);
 app.use("/api/marketplace", routes);
 app.use("/", routes);
 
-app.use((req, res) => {
-  return res.status(404).json({
-    success: false,
-    error: {
-      code: "ROUTE_NOT_FOUND",
-      message: `Cannot ${req.method} ${req.originalUrl}`,
-    },
-  });
-});
-
-app.use((err, req, res, next) => {
-  if (res.headersSent) return next(err);
+app.use((err, _req, res, _next) => {
+  console.error("[Marketplace Service Error]", err.message);
 
   if (err?.code === "LIMIT_FILE_SIZE") {
-    return res.status(413).json({
-      success: false,
-      error: {
-        code: "FILE_TOO_LARGE",
-        message: "Uploaded archive exceeds the maximum allowed file size",
-      },
-    });
+    return res.status(413).json({ error: "Uploaded archive exceeds maximum size" });
   }
 
-  const statusCode = Number(err?.statusCode || err?.status) || 500;
-  return res.status(statusCode).json({
-    success: false,
-    error: {
-      code: err?.code || "INTERNAL_ERROR",
-      message: err?.message || "Internal server error",
-    },
-  });
+  const status = Number(err?.statusCode || err?.status) || 500;
+  return res.status(status).json({ error: err?.message || "Internal server error" });
 });
 
-async function bootstrap() {
-  await connectDB();
-  app.listen(port, () => {
-    console.log(`[marketplace] Service listening on port ${port}`);
-  });
-}
+const PORT = Number(process.env.PORT) || 4005;
 
-bootstrap().catch((err) => {
-  console.error("[marketplace] Failed to start service:", err);
-  process.exit(1);
+app.listen(PORT, async () => {
+  console.log(`Marketplace Service running on port ${PORT}`);
+  try {
+    await connectDB();
+  } catch (err) {
+    console.error("[Marketplace Service] Failed to connect to MongoDB:", err.message);
+  }
 });

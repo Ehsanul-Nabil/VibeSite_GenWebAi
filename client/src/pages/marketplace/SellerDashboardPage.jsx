@@ -6,8 +6,59 @@ import {
   Send,
   UploadCloud,
   Sparkles,
+  ShieldCheck,
 } from "lucide-react";
 import { useMarketplace } from "../../context/MarketplaceContext";
+
+function getSellerReviewDetails(item) {
+  const ai = item?.moderation?.aiReview || item?.aiReview || {};
+  const accuracy =
+    ai.accuracyScore ??
+    (ai.correctionRate !== undefined
+      ? Math.max(0, 100 - Number(ai.correctionRate))
+      : null);
+  const correctionRate =
+    ai.correctionRate ??
+    (accuracy !== null ? Math.max(0, 100 - Number(accuracy)) : null);
+  const suggestions = Array.isArray(ai.suggestions)
+    ? ai.suggestions
+    : Array.isArray(ai.fixes)
+    ? ai.fixes
+    : [];
+
+  let studioPermissionLabel = "Pending Admin Review";
+  let studioPermissionTone =
+    "bg-amber-500/15 text-amber-200 border-amber-500/30";
+
+  if (typeof item?.moderation?.studioUploadPermission === "boolean") {
+    if (item.moderation.studioUploadPermission && item.status === "approved") {
+      studioPermissionLabel = "VibeSite Studio Permission: Granted";
+      studioPermissionTone =
+        "bg-emerald-500/15 text-emerald-200 border-emerald-500/30";
+    } else if (item.status === "rejected") {
+      studioPermissionLabel = "VibeSite Studio Permission: Denied";
+      studioPermissionTone =
+        "bg-rose-500/15 text-rose-200 border-rose-500/30";
+    }
+  } else if (item.status === "approved") {
+    studioPermissionLabel = "VibeSite Studio Permission: Granted";
+    studioPermissionTone =
+      "bg-emerald-500/15 text-emerald-200 border-emerald-500/30";
+  } else if (item.status === "rejected") {
+    studioPermissionLabel = "VibeSite Studio Permission: Denied";
+    studioPermissionTone =
+      "bg-rose-500/15 text-rose-200 border-rose-500/30";
+  }
+
+  return {
+    accuracy,
+    correctionRate,
+    suggestions,
+    feedback: item?.moderation?.feedback || "",
+    studioPermissionLabel,
+    studioPermissionTone,
+  };
+}
 
 export default function SellerDashboardPage() {
   const navigate = useNavigate();
@@ -32,8 +83,13 @@ export default function SellerDashboardPage() {
 
   const handleResubmit = async (listingId) => {
     try {
-      await updateListing(listingId, { status: "pending_approval" });
-      setNotice("Listing submitted for automated AI review.");
+      await updateListing(listingId, {
+        status: "pending_approval",
+        submitForApproval: true,
+      });
+      setNotice(
+        "Listing submitted for AI review and queued for Admin VibeSite Studio permission."
+      );
       await fetchSellerDashboard(statusFilter);
     } catch (err) {
       setNotice(err.message);
@@ -56,7 +112,9 @@ export default function SellerDashboardPage() {
       } else {
         await publishNewVersion(listingId, { version });
       }
-      setNotice(`Version ${version} published.`);
+      setNotice(
+        `Version ${version} released and sent for AI + Admin review.`
+      );
       setVersionInputs((prev) => ({ ...prev, [listingId]: "" }));
       setVersionFiles((prev) => ({ ...prev, [listingId]: null }));
       await fetchSellerDashboard(statusFilter);
@@ -146,76 +204,123 @@ export default function SellerDashboardPage() {
           </div>
         ) : (
           <div className="space-y-4">
-            {sellerListings.map((item) => (
-              <div
-                key={item._id}
-                className="p-6 rounded-2xl bg-white/[0.03] border border-white/10 space-y-4"
-              >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2.5">
-                      <h2 className="text-lg font-bold">{item.title}</h2>
-                      <span className="text-xs px-2.5 py-0.5 rounded-full bg-white/10 text-white/80 capitalize">
-                        {(item.status || "draft").replace("_", " ")}
-                      </span>
-                    </div>
-                    <p className="text-sm text-white/60 mt-1">
-                      {item.shortSummary || item.description}
-                    </p>
-                    {item.moderation?.feedback && (
-                      <div className="mt-2.5 p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-200 flex items-start gap-2">
-                        <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />
-                        <span>
-                          <strong>AI Review Note:</strong> {item.moderation.feedback}
+            {sellerListings.map((item) => {
+              const details = getSellerReviewDetails(item);
+
+              return (
+                <div
+                  key={item._id}
+                  className="p-6 rounded-2xl bg-white/[0.03] border border-white/10 space-y-4"
+                >
+                  <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+                    <div className="space-y-2.5 flex-1">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <h2 className="text-lg font-bold">{item.title}</h2>
+                        <span className="text-xs px-2.5 py-0.5 rounded-full bg-white/10 text-white/80 capitalize">
+                          {(item.status || "draft").replace("_", " ")}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full border ${details.studioPermissionTone}`}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          {details.studioPermissionLabel}
                         </span>
                       </div>
+
+                      <p className="text-sm text-white/60">
+                        {item.shortSummary || item.description}
+                      </p>
+
+                      {(details.accuracy !== null ||
+                        details.correctionRate !== null ||
+                        details.feedback ||
+                        details.suggestions.length > 0) && (
+                        <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-100 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-200">
+                              <Sparkles className="w-4 h-4 shrink-0" />
+                              AI Review & Moderation Feedback
+                            </span>
+                            <div className="flex flex-wrap gap-3">
+                              {details.accuracy !== null && (
+                                <span>
+                                  Accuracy: <strong>{details.accuracy}%</strong>
+                                </span>
+                              )}
+                              {details.correctionRate !== null && (
+                                <span>
+                                  Correction Rate:{" "}
+                                  <strong>{details.correctionRate}%</strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {details.feedback && (
+                            <p className="text-white/80">{details.feedback}</p>
+                          )}
+
+                          {details.suggestions.length > 0 && (
+                            <div>
+                              <div className="font-medium text-indigo-200 mb-1">
+                                Suggested Modifications:
+                              </div>
+                              <ul className="list-disc pl-5 space-y-1 text-white/80">
+                                {details.suggestions.map((sug, idx) => (
+                                  <li key={idx}>{sug}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {(item.status === "draft" || item.status === "rejected") && (
+                      <button
+                        onClick={() => handleResubmit(item._id)}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold self-start cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" /> Submit for AI & Admin Review
+                      </button>
                     )}
                   </div>
 
-                  {(item.status === "draft" || item.status === "rejected") && (
+                  {/* New Version Bar */}
+                  <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
+                    <input
+                      type="text"
+                      placeholder="Version (e.g. 1.1.0)"
+                      value={versionInputs[item._id] || ""}
+                      onChange={(e) =>
+                        setVersionInputs((prev) => ({
+                          ...prev,
+                          [item._id]: e.target.value,
+                        }))
+                      }
+                      className="sm:w-40 px-3 py-2 rounded-lg bg-white/[0.04] border border-white/10 text-xs"
+                    />
+                    <input
+                      type="file"
+                      accept=".zip,application/zip"
+                      onChange={(e) =>
+                        setVersionFiles((prev) => ({
+                          ...prev,
+                          [item._id]: e.target.files?.[0] || null,
+                        }))
+                      }
+                      className="flex-1 text-xs text-white/70 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-white/10 file:text-white"
+                    />
                     <button
-                      onClick={() => handleResubmit(item._id)}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold self-start cursor-pointer"
+                      onClick={() => handleReleaseVersion(item._id)}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer"
                     >
-                      <Send className="w-3.5 h-3.5" /> Re-run AI Review
+                      <UploadCloud className="w-3.5 h-3.5" /> Release Version
                     </button>
-                  )}
+                  </div>
                 </div>
-
-                {/* New Version Bar */}
-                <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
-                  <input
-                    type="text"
-                    placeholder="Version (e.g. 1.1.0)"
-                    value={versionInputs[item._id] || ""}
-                    onChange={(e) =>
-                      setVersionInputs((prev) => ({
-                        ...prev,
-                        [item._id]: e.target.value,
-                      }))
-                    }
-                    className="sm:w-40 px-3 py-2 rounded-lg bg-white/[0.04] border border-white/10 text-xs"
-                  />
-                  <input
-                    type="file"
-                    accept=".zip,application/zip"
-                    onChange={(e) =>
-                      setVersionFiles((prev) => ({
-                        ...prev,
-                        [item._id]: e.target.files?.[0] || null,
-                      }))
-                    }
-                    className="flex-1 text-xs text-white/70 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-white/10 file:text-white"
-                  />
-                  <button
-                    onClick={() => handleReleaseVersion(item._id)}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer"
-                  >
-                    <UploadCloud className="w-3.5 h-3.5" /> Release Version
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
