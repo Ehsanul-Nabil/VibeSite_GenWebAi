@@ -1,32 +1,52 @@
 import React, { createContext, useCallback, useContext, useState } from "react";
+import api from "../api/api";
 
 const MarketplaceContext = createContext(null);
 
-const API_BASE =
-  (import.meta.env?.VITE_API_BASE_URL || "").replace(/\/$/, "") + "/api/marketplace";
+const MARKETPLACE_PREFIX = "/api/marketplace";
 
 async function requestJson(path, options = {}) {
   const isFormData = options.body instanceof FormData;
-  const res = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    ...options,
-    headers: {
-      ...(isFormData ? {} : { "Content-Type": "application/json" }),
-      ...(options.headers || {}),
-    },
-  });
+  const method = (options.method || "GET").toLowerCase();
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data?.success === false) {
-    const err = new Error(
-      data?.error?.message || data?.message || `Request failed (${res.status})`
-    );
-    err.status = res.status;
-    err.code = data?.error?.code || "REQUEST_FAILED";
-    err.details = data?.error?.details || null;
-    throw err;
+  try {
+    const res = await api.request({
+      url: `${MARKETPLACE_PREFIX}${path}`,
+      method,
+      data: options.body,
+      headers: {
+        ...(isFormData ? { "Content-Type": "multipart/form-data" } : {}),
+        ...(options.headers || {}),
+      },
+    });
+
+    const data = res?.data ?? {};
+    if (data?.success === false) {
+      const err = new Error(
+        data?.error?.message || data?.message || `Request failed (${res.status})`
+      );
+      err.status = res.status;
+      err.code = data?.error?.code || "REQUEST_FAILED";
+      err.details = data?.error?.details || null;
+      err.resolution = data?.error?.resolution || null;
+      throw err;
+    }
+    return data;
+  } catch (axiosErr) {
+    if (axiosErr?.response) {
+      const status = axiosErr.response.status;
+      const data = axiosErr.response.data || {};
+      const err = new Error(
+        data?.error?.message || data?.message || `Request failed (${status})`
+      );
+      err.status = status;
+      err.code = data?.error?.code || "REQUEST_FAILED";
+      err.details = data?.error?.details || null;
+      err.resolution = data?.error?.resolution || null;
+      throw err;
+    }
+    throw axiosErr;
   }
-  return data;
 }
 
 export function MarketplaceProvider({ children }) {
@@ -86,7 +106,7 @@ export function MarketplaceProvider({ children }) {
     (zipFile) =>
       run(async () => {
         const formData = new FormData();
-        formData.append("bundle", zipFile);
+        formData.append("archive", zipFile);
         return requestJson("/publish/inspect-local", {
           method: "POST",
           body: formData,
@@ -105,7 +125,12 @@ export function MarketplaceProvider({ children }) {
                 const fd = new FormData();
                 Object.entries(payloadOrFormData).forEach(([k, v]) => {
                   if (v !== undefined && v !== null) {
-                    fd.append(k, typeof v === "object" && !(v instanceof File) ? JSON.stringify(v) : v);
+                    fd.append(
+                      k,
+                      typeof v === "object" && !(v instanceof File)
+                        ? JSON.stringify(v)
+                        : v
+                    );
                   }
                 });
                 return fd;
@@ -120,7 +145,7 @@ export function MarketplaceProvider({ children }) {
       run(async () =>
         requestJson("/publish/from-studio", {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: payload,
         })
       ),
     [run]
@@ -144,7 +169,7 @@ export function MarketplaceProvider({ children }) {
       run(async () =>
         requestJson(`/seller/listings/${encodeURIComponent(listingId)}`, {
           method: "PATCH",
-          body: JSON.stringify(payload),
+          body: payload,
         })
       ),
     [run]
@@ -152,13 +177,12 @@ export function MarketplaceProvider({ children }) {
 
   const publishNewVersion = useCallback(
     (listingId, payloadOrFormData) =>
-      run(async () => {
-        const isForm = payloadOrFormData instanceof FormData;
-        return requestJson(`/seller/listings/${encodeURIComponent(listingId)}/versions`, {
+      run(async () =>
+        requestJson(`/seller/listings/${encodeURIComponent(listingId)}/versions`, {
           method: "POST",
-          body: isForm ? payloadOrFormData : JSON.stringify(payloadOrFormData),
-        });
-      }),
+          body: payloadOrFormData,
+        })
+      ),
     [run]
   );
 
@@ -168,7 +192,7 @@ export function MarketplaceProvider({ children }) {
       run(async () =>
         requestJson(`/listings/${encodeURIComponent(listingId)}/checkout`, {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: payload,
         })
       ),
     [run]
@@ -190,7 +214,7 @@ export function MarketplaceProvider({ children }) {
       run(async () =>
         requestJson(`/listings/${encodeURIComponent(listingId)}/reviews`, {
           method: "POST",
-          body: JSON.stringify(reviewPayload),
+          body: reviewPayload,
         })
       ),
     [run]
@@ -229,7 +253,7 @@ export function MarketplaceProvider({ children }) {
       run(async () =>
         requestJson(`/admin/listings/${encodeURIComponent(listingId)}/moderate`, {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: payload,
         })
       ),
     [run]

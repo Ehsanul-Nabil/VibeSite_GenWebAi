@@ -224,11 +224,10 @@ MarketplaceListingSchema.index({ status: 1, category: 1, createdAt: -1 });
 MarketplaceListingSchema.index({ status: 1, isFeatured: 1, trendingScore: -1 });
 MarketplaceListingSchema.index({ sellerId: 1, status: 1, updatedAt: -1 });
 
-MarketplaceListingSchema.pre("validate", function normalizePricing(next) {
+MarketplaceListingSchema.pre("validate", function normalizePricing() {
   if (this.pricingType === "free") {
     this.priceAmount = 0;
   }
-  next();
 });
 
 const MarketplaceListing =

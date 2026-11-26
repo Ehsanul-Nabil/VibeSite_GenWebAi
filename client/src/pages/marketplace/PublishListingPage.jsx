@@ -1,7 +1,55 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Upload, FolderGit2, ShieldAlert, CheckCircle2 } from "lucide-react";
+import {
+  ArrowLeft,
+  Upload,
+  FolderGit2,
+  ShieldAlert,
+  CheckCircle2,
+  Sparkles,
+  Wrench,
+} from "lucide-react";
 import { useMarketplace } from "../../context/MarketplaceContext";
+
+function extractAiFixes(err) {
+  if (!err) return [];
+  const rawFixes =
+    err?.resolution?.fixes ||
+    err?.error?.resolution?.fixes ||
+    err?.data?.error?.resolution?.fixes ||
+    err?.details?.resolution?.fixes ||
+    [];
+  return Array.isArray(rawFixes) ? rawFixes.map(String).filter(Boolean) : [];
+}
+
+function formatApiError(err) {
+  if (!err) return "Something went wrong while publishing.";
+
+  const fieldErrors =
+    err?.details?.fieldErrors ||
+    err?.error?.details?.fieldErrors ||
+    err?.data?.error?.details?.fieldErrors;
+
+  if (fieldErrors && typeof fieldErrors === "object") {
+    const messages = Object.entries(fieldErrors).flatMap(([field, msgs]) =>
+      Array.isArray(msgs)
+        ? msgs.map((m) => `${field}: ${m}`)
+        : msgs
+        ? [`${field}: ${msgs}`]
+        : []
+    );
+    if (messages.length > 0) {
+      return messages.join(" • ");
+    }
+  }
+
+  return (
+    err?.error?.message ||
+    err?.data?.error?.message ||
+    err?.message ||
+    "Failed to publish listing."
+  );
+}
 
 export default function PublishListingPage() {
   const navigate = useNavigate();
@@ -20,9 +68,40 @@ export default function PublishListingPage() {
   const [zipFile, setZipFile] = useState(null);
 
   const [inspection, setInspection] = useState(null);
+  const [aiReview, setAiReview] = useState(null);
+  const [aiFixes, setAiFixes] = useState([]);
   const [submitting, setSubmitting] = useState(false);
   const [message, setMessage] = useState(null);
   const [errMsg, setErrMsg] = useState(null);
+
+  const validateForm = (parsedTags) => {
+    const trimmedTitle = title.trim();
+    const trimmedSummary = shortSummary.trim();
+    const trimmedDesc = description.trim();
+
+    if (mode === "local" && !zipFile) {
+      return "Please attach a .zip project bundle.";
+    }
+    if (mode === "studio" && !studioProjectId.trim()) {
+      return "Please enter a VibeSite Studio Project ID.";
+    }
+    if (trimmedTitle.length < 3 || trimmedTitle.length > 140) {
+      return `Title must be between 3 and 140 characters (currently ${trimmedTitle.length}).`;
+    }
+    if (trimmedSummary.length < 10 || trimmedSummary.length > 280) {
+      return `Short Summary must be between 10 and 280 characters (currently ${trimmedSummary.length}).`;
+    }
+    if (trimmedDesc.length < 10 || trimmedDesc.length > 20000) {
+      return `Description must be between 10 and 20,000 characters (currently ${trimmedDesc.length}).`;
+    }
+    if (pricingType === "paid" && (Number.isNaN(Number(price)) || Number(price) < 0)) {
+      return "Price must be a valid non-negative number.";
+    }
+    if (parsedTags.length > 25) {
+      return "You can add up to 25 tags.";
+    }
+    return null;
+  };
 
   const handleInspect = async () => {
     if (!zipFile) {
@@ -31,20 +110,28 @@ export default function PublishListingPage() {
     }
     setSubmitting(true);
     setErrMsg(null);
+    setAiFixes([]);
     setMessage(null);
+    setAiReview(null);
     try {
       const res = await inspectLocalArchive(zipFile);
       setInspection(res);
-      const ai = res?.aiMetadata || res?.draftMetadata || res?.metadata;
+      const ai =
+        res?.aiMetadata ||
+        res?.draftMetadata ||
+        res?.metadata ||
+        res?.aiSuggestion;
       if (ai) {
         if (!title && ai.title) setTitle(ai.title);
         if (!shortSummary && ai.shortSummary) setShortSummary(ai.shortSummary);
         if (!description && ai.description) setDescription(ai.description);
         if (!tags && Array.isArray(ai.tags)) setTags(ai.tags.join(", "));
+        if (!tags && Array.isArray(ai.techStack)) setTags(ai.techStack.join(", "));
       }
       setMessage("Archive inspected successfully.");
     } catch (err) {
-      setErrMsg(err.message);
+      setErrMsg(formatApiError(err));
+      setAiFixes(extractAiFixes(err));
     } finally {
       setSubmitting(false);
     }
@@ -54,38 +141,42 @@ export default function PublishListingPage() {
     e.preventDefault();
     setSubmitting(true);
     setErrMsg(null);
+    setAiFixes([]);
     setMessage(null);
+    setAiReview(null);
 
     const parsedTags = tags
       .split(",")
       .map((t) => t.trim())
       .filter(Boolean);
 
+    const clientError = validateForm(parsedTags);
+    if (clientError) {
+      setErrMsg(clientError);
+      setSubmitting(false);
+      return;
+    }
+
     try {
+      let response;
       if (mode === "local") {
-        if (!zipFile) {
-          throw new Error("Please attach a .zip project bundle.");
-        }
         const fd = new FormData();
-        fd.append("bundle", zipFile);
-        if (title) fd.append("title", title);
-        if (shortSummary) fd.append("shortSummary", shortSummary);
-        if (description) fd.append("description", description);
+        fd.append("archive", zipFile);
+        fd.append("title", title.trim());
+        fd.append("shortSummary", shortSummary.trim());
+        fd.append("description", description.trim());
         fd.append("category", category);
         fd.append("pricingType", pricingType);
         fd.append("price", pricingType === "free" ? "0" : String(price || 0));
         fd.append("tags", JSON.stringify(parsedTags));
 
-        await publishFromLocal(fd);
+        response = await publishFromLocal(fd);
       } else {
-        if (!studioProjectId.trim()) {
-          throw new Error("Please enter a VibeSite Studio Project ID.");
-        }
-        await publishFromStudio({
+        response = await publishFromStudio({
           studioProjectId: studioProjectId.trim(),
-          title: title || undefined,
-          shortSummary: shortSummary || undefined,
-          description: description || undefined,
+          title: title.trim(),
+          shortSummary: shortSummary.trim(),
+          description: description.trim(),
           category,
           pricingType,
           price: pricingType === "free" ? 0 : Number(price || 0),
@@ -93,14 +184,26 @@ export default function PublishListingPage() {
         });
       }
 
-      setMessage("Listing submitted! Redirecting to Seller Dashboard...");
-      setTimeout(() => navigate("/marketplace/seller"), 900);
+      const review = response?.aiReview || response?.data?.aiReview || null;
+      setAiReview(review);
+
+      setMessage(
+        review?.permissionGranted
+          ? "AI granted permission and approved your listing! Redirecting to Seller Dashboard..."
+          : "Listing processed with AI review notes. Redirecting to Seller Dashboard..."
+      );
+      setTimeout(() => navigate("/marketplace/seller"), 1800);
     } catch (err) {
-      setErrMsg(err.message);
+      setErrMsg(formatApiError(err));
+      setAiFixes(extractAiFixes(err));
     } finally {
       setSubmitting(false);
     }
   };
+
+  const suggestions = Array.isArray(aiReview?.suggestions || aiReview?.fixes)
+    ? aiReview.suggestions || aiReview.fixes
+    : [];
 
   return (
     <div className="min-h-screen bg-[#040404] text-white px-6 py-10">
@@ -204,9 +307,15 @@ export default function PublishListingPage() {
             )}
 
             <div>
-              <label className="block text-sm font-medium mb-1">Title</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-sm font-medium">Title</label>
+                <span className="text-xs text-white/50">
+                  Min 3 chars ({title.trim().length}/140)
+                </span>
+              </div>
               <input
                 type="text"
+                maxLength={140}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="e.g., SaaS Starter Kit with Auth & Billing"
@@ -215,25 +324,37 @@ export default function PublishListingPage() {
             </div>
 
             <div>
-              <label className="block text-sm font-medium mb-1">
-                Short Summary
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-sm font-medium">
+                  Short Summary
+                </label>
+                <span className="text-xs text-white/50">
+                  Min 10 chars ({shortSummary.trim().length}/280)
+                </span>
+              </div>
               <input
                 type="text"
+                maxLength={280}
                 value={shortSummary}
                 onChange={(e) => setShortSummary(e.target.value)}
-                placeholder="One-line pitch for catalog cards"
+                placeholder="At least 10 characters — one-line pitch for catalog cards"
                 className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-indigo-500"
               />
             </div>
 
             <div>
-              <label className="block text-sm font-medium mb-1">Description</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-sm font-medium">Description</label>
+                <span className="text-xs text-white/50">
+                  Min 10 chars ({description.trim().length}/20000)
+                </span>
+              </div>
               <textarea
                 rows={4}
+                maxLength={20000}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Describe setup instructions, included modules, and architecture..."
+                placeholder="At least 10 characters — describe setup instructions, included modules, and architecture..."
                 className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-indigo-500"
               />
             </div>
@@ -295,15 +416,63 @@ export default function PublishListingPage() {
             </div>
 
             {errMsg && (
-              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm">
-                {errMsg}
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-sm space-y-2">
+                <div>{errMsg}</div>
+                {aiFixes.length > 0 && (
+                  <div className="pt-2 border-t border-red-500/20 text-red-200">
+                    <div className="font-medium flex items-center gap-1.5 mb-1">
+                      <Wrench className="w-4 h-4 shrink-0" />
+                      <span>AI Suggested Fixes:</span>
+                    </div>
+                    <ul className="list-disc pl-5 space-y-1 text-xs">
+                      {aiFixes.map((fix, idx) => (
+                        <li key={idx}>{fix}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
             )}
 
             {message && (
               <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4" />
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>{message}</span>
+              </div>
+            )}
+
+            {aiReview && (
+              <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-sm space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-indigo-200 flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 shrink-0" />
+                    <span>
+                      {aiReview.permissionGranted
+                        ? "AI Permission Granted"
+                        : "AI Permission Denied / Changes Needed"}
+                    </span>
+                  </div>
+                  {aiReview.status && (
+                    <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-white/80">
+                      Status: {aiReview.status}
+                    </span>
+                  )}
+                </div>
+                {aiReview.feedback && (
+                  <p className="text-white/80 text-xs">{aiReview.feedback}</p>
+                )}
+                {suggestions.length > 0 && (
+                  <div className="pt-1">
+                    <div className="text-xs font-medium text-indigo-200 mb-1">
+                      Suggested Modifications:
+                    </div>
+                    <ul className="list-disc pl-5 space-y-1 text-xs text-white/80">
+                      {suggestions.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
             )}
 
@@ -312,7 +481,7 @@ export default function PublishListingPage() {
               disabled={submitting}
               className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold cursor-pointer"
             >
-              {submitting ? "Publishing..." : "Publish Listing"}
+              {submitting ? "Publishing & Running AI Review..." : "Publish Listing"}
             </button>
           </form>
         </div>

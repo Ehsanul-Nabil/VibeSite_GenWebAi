@@ -10,7 +10,9 @@ export function authMiddleware(req, res, next) {
   }
 
   try {
+    console.log("kfkfkfjk")
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    console.log(decoded)
     req.user = decoded;
     return next();
   } catch (error) {

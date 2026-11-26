@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, PlusCircle, Send, UploadCloud } from "lucide-react";
+import {
+  ArrowLeft,
+  PlusCircle,
+  Send,
+  UploadCloud,
+  Sparkles,
+} from "lucide-react";
 import { useMarketplace } from "../../context/MarketplaceContext";
 
 export default function SellerDashboardPage() {
@@ -27,7 +33,7 @@ export default function SellerDashboardPage() {
   const handleResubmit = async (listingId) => {
     try {
       await updateListing(listingId, { status: "pending_approval" });
-      setNotice("Listing submitted for moderation.");
+      setNotice("Listing submitted for automated AI review.");
       await fetchSellerDashboard(statusFilter);
     } catch (err) {
       setNotice(err.message);
@@ -156,6 +162,14 @@ export default function SellerDashboardPage() {
                     <p className="text-sm text-white/60 mt-1">
                       {item.shortSummary || item.description}
                     </p>
+                    {item.moderation?.feedback && (
+                      <div className="mt-2.5 p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-200 flex items-start gap-2">
+                        <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>
+                          <strong>AI Review Note:</strong> {item.moderation.feedback}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {(item.status === "draft" || item.status === "rejected") && (
@@ -163,7 +177,7 @@ export default function SellerDashboardPage() {
                       onClick={() => handleResubmit(item._id)}
                       className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold self-start cursor-pointer"
                     >
-                      <Send className="w-3.5 h-3.5" /> Submit for Approval
+                      <Send className="w-3.5 h-3.5" /> Re-run AI Review
                     </button>
                   )}
                 </div>
