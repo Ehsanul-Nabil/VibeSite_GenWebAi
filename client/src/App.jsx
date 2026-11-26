@@ -1,71 +1,149 @@
+// import { Navigate, Route, Routes } from 'react-router-dom';
+// import Generate from './pages/Generate';
+// import Home from './pages/Home';
+// import BuilderPage from './pages/BuilderPage';
+// import PreviewPage from './pages/PreviewPage';
+// import { Toaster } from 'react-hot-toast';
+// import PublishPage from './pages/PublishPage';
+// import Dashboard from './pages/Dashboard';
+// import Pricing from './pages/Pricing';
+// import { AuthLayout } from './components/layout/Layout';
+// import Marketplace from './pages/MarketPlace';
+// import ListingDetailPage from './components/marketplace/ListingDetailsPage';
+// import AutomateHome from './pages/automate/Home';
+// import Agents from './pages/automate/Agents';
+// import CreateAgent from './pages/automate/CreateAgent';
+// import Integration from './pages/automate/Integration';
+// import WorkspaceIDE from "./pages/WorkspaceIDE";
+// import CreateProject from "./pages/CreateProject";
+
+
+// const App = () => {
+//   return (
+//     <>
+//     <Toaster/>
+//     <Routes>
+
+//       <Route path='/' element={<Home />} />
+
+//       {/* Protected Routes */}
+//       <Route element={<AuthLayout />}>
+//         <Route path='/generate' element={<Generate />} />
+//         {/* <Route path='/dashboard' element={userData?<Dashboard/>:<Home/>}/> */}
+//         <Route path='/dashboard' element={<Dashboard/>}  />
+//         <Route path="/marketplace" element={<Marketplace />} />
+//         <Route path='/builder/:id' element={<BuilderPage />} /> 
+//          <Route path='/preview/:id' element={<PreviewPage />} />
+//         <Route path='/pricing' element={<Pricing/>} />
+//         <Route path="/marketplace/:id" element={<ListingDetailPage />} />
+//         {/* Automate AI Routes */}
+//         <Route path='/automate' element={<AutomateHome />} />
+//         <Route path='/automate/agents' element={<Agents />} />
+//         <Route path='/automate/agents/new' element={<CreateAgent />} />
+//         <Route path='/automate/integrations' element={<Integration />} />
+//         <Route path="/project/:id" element={<WorkspaceIDE />} />
+
+//         <Route path="/create" element={<CreateProject />} />
+//       </Route>
+
+
+//       {/* Public Routes */}
+//       {/* <Route path='/publish/:id' element={<PublishPage/>} /> */}
+     
+//      {/* Catch-all */}
+//       <Route path='*' element={<Navigate to="/" replace />} />
+
+//     </Routes>
+//     </>
+//   );
+// };
+
+// export default App;
+
+
+
+
+
+//       {/* <Route element={<GuestLayout />}> */}
+//         {/* passing the string "login" */}
+//         {/* <Route path='/login' element={<AuthPage mode="login" />} />  */}
+//         {/* <Route path='/register' element={<AuthPage mode="register" />} /> */}
+//       {/* </Route> */}
+
+
 import { Navigate, Route, Routes } from 'react-router-dom';
+import { Toaster } from 'react-hot-toast';
+import { MarketplaceProvider } from './context/MarketplaceContext';
+
 import Generate from './pages/Generate';
 import Home from './pages/Home';
 import BuilderPage from './pages/BuilderPage';
 import PreviewPage from './pages/PreviewPage';
-import { Toaster } from 'react-hot-toast';
 import PublishPage from './pages/PublishPage';
 import Dashboard from './pages/Dashboard';
 import Pricing from './pages/Pricing';
 import { AuthLayout } from './components/layout/Layout';
-import Marketplace from './pages/MarketPlace';
-import ListingDetailPage from './components/marketplace/ListingDetailsPage';
+
+import MarketplaceHome from './pages/marketplace/MarketplaceHome';
+import ListingDetailPage from './pages/marketplace/ListingDetailPage';
+import PublishListingPage from './pages/marketplace/PublishListingPage';
+import SellerDashboardPage from './pages/marketplace/SellerDashboardPage';
+import PurchasesPage from './pages/marketplace/PurchasesPage';
+import AdminModerationPage from './pages/marketplace/AdminModerationPage';
+
 import AutomateHome from './pages/automate/Home';
 import Agents from './pages/automate/Agents';
 import CreateAgent from './pages/automate/CreateAgent';
 import Integration from './pages/automate/Integration';
-import WorkspaceIDE from "./pages/WorkspaceIDE";
-import CreateProject from "./pages/CreateProject";
-
+import WorkspaceIDE from './pages/WorkspaceIDE';
+import CreateProject from './pages/CreateProject';
 
 const App = () => {
   return (
-    <>
-    <Toaster/>
-    <Routes>
+    <MarketplaceProvider>
+      <Toaster />
+      <Routes>
+        <Route path="/" element={<Home />} />
 
-      <Route path='/' element={<Home />} />
+        {/* Protected Routes */}
+        <Route element={<AuthLayout />}>
+          <Route path="/generate" element={<Generate />} />
+          <Route path="/dashboard" element={<Dashboard />} />
 
-      {/* Protected Routes */}
-      <Route element={<AuthLayout />}>
-        <Route path='/generate' element={<Generate />} />
-        {/* <Route path='/dashboard' element={userData?<Dashboard/>:<Home/>}/> */}
-        <Route path='/dashboard' element={<Dashboard/>}  />
-        <Route path="/marketplace" element={<Marketplace />} />
-        <Route path='/builder/:id' element={<BuilderPage />} /> 
-         <Route path='/preview/:id' element={<PreviewPage />} />
-        <Route path='/pricing' element={<Pricing/>} />
-        <Route path="/marketplace/:id" element={<ListingDetailPage />} />
-        {/* Automate AI Routes */}
-        <Route path='/automate' element={<AutomateHome />} />
-        <Route path='/automate/agents' element={<Agents />} />
-        <Route path='/automate/agents/new' element={<CreateAgent />} />
-        <Route path='/automate/integrations' element={<Integration />} />
-        <Route path="/project/:id" element={<WorkspaceIDE />} />
+          {/* Marketplace Routes */}
+          <Route path="/marketplace" element={<MarketplaceHome />} />
+          <Route path="/marketplace/publish" element={<PublishListingPage />} />
+          <Route path="/marketplace/seller" element={<SellerDashboardPage />} />
+          <Route path="/marketplace/purchases" element={<PurchasesPage />} />
+          <Route path="/marketplace/admin" element={<AdminModerationPage />} />
+          <Route
+            path="/marketplace/listings/:idOrSlug"
+            element={<ListingDetailPage />}
+          />
+          <Route path="/marketplace/:id" element={<ListingDetailPage />} />
 
-        <Route path="/create" element={<CreateProject />} />
-      </Route>
+          <Route path="/builder/:id" element={<BuilderPage />} />
+          <Route path="/preview/:id" element={<PreviewPage />} />
+          <Route path="/pricing" element={<Pricing />} />
 
+          {/* Automate AI Routes */}
+          <Route path="/automate" element={<AutomateHome />} />
+          <Route path="/automate/agents" element={<Agents />} />
+          <Route path="/automate/agents/new" element={<CreateAgent />} />
+          <Route path="/automate/integrations" element={<Integration />} />
 
-      {/* Public Routes */}
-      {/* <Route path='/publish/:id' element={<PublishPage/>} /> */}
-     
-     {/* Catch-all */}
-      <Route path='*' element={<Navigate to="/" replace />} />
+          <Route path="/project/:id" element={<WorkspaceIDE />} />
+          <Route path="/create" element={<CreateProject />} />
+        </Route>
 
-    </Routes>
-    </>
+        {/* Public Routes */}
+        {/* <Route path='/publish/:id' element={<PublishPage/>} /> */}
+
+        {/* Catch-all */}
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </MarketplaceProvider>
   );
 };
 
 export default App;
-
-
-
-
-
-      {/* <Route element={<GuestLayout />}> */}
-        {/* passing the string "login" */}
-        {/* <Route path='/login' element={<AuthPage mode="login" />} />  */}
-        {/* <Route path='/register' element={<AuthPage mode="register" />} /> */}
-      {/* </Route> */}

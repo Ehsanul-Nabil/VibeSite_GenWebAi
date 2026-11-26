@@ -1,0 +1,676 @@
+import crypto from "crypto";
+import path from "path";
+import yauzl from "yauzl";
+import { z } from "zod";
+import {
+  MarketplaceListing,
+  MarketplaceProjectVersion,
+} from "../models/index.js";
+
+const MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024; // 200 MB
+const MAX_READ_BYTES = 256 * 1024; // 256 KB per inspected file
+const IGNORED_PATH_SEGMENTS = ["node_modules", ".git", ".next", "dist", "build", ".turbo"];
+
+const SECRET_RULES = [
+  { label: "Private Key", regex: /-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+  { label: "AWS Access Key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: "Stripe Secret Key", regex: /\bsk_(live|test)_[0-9a-zA-Z]{16,}\b/ },
+  { label: "MongoDB URI with credentials", regex: /mongodb(\+srv)?:\/\/[^:\s]+:[^@\s]+@/i },
+];
+
+const publishMetadataSchema = z.object({
+  title: z.string().trim().min(3).max(140),
+  shortSummary: z.string().trim().min(10).max(280),
+  description: z.string().trim().min(10).max(20000),
+  readmeMd: z.string().max(50000).optional().default(""),
+  setupInstructionsMd: z.string().max(20000).optional().default(""),
+  category: z.enum([
+    "websites",
+    "saas",
+    "dashboards",
+    "ecommerce",
+    "mern",
+    "nextjs",
+    "other",
+  ]),
+  techStack: z.array(z.string().trim().min(1)).max(25).optional().default([]),
+  features: z.array(z.string().trim().min(1)).max(50).optional().default([]),
+  requirements: z.array(z.string().trim().min(1)).max(30).optional().default([]),
+  pricingType: z.enum(["free", "paid"]).optional().default("free"),
+  priceAmount: z.coerce.number().min(0).optional().default(0),
+  currency: z.string().trim().min(1).max(10).optional().default("USD"),
+  licenceType: z
+    .enum(["standard", "extended", "commercial", "personal"])
+    .optional()
+    .default("standard"),
+  demoUrl: z.string().trim().url().optional().or(z.literal("")).default(""),
+  thumbnailUrl: z.string().trim().optional().default(""),
+  screenshots: z
+    .array(
+      z.object({
+        url: z.string().trim().min(1),
+        caption: z.string().trim().max(160).optional().default(""),
+        order: z.coerce.number().int().min(0).optional().default(0),
+      })
+    )
+    .max(15)
+    .optional()
+    .default([]),
+  version: z.string().trim().min(1).max(32).optional().default("1.0.0"),
+  changelog: z.string().trim().max(5000).optional().default(""),
+  submitForApproval: z.boolean().optional().default(true),
+});
+
+function resolveUserId(user) {
+  if (!user) return null;
+  return user.id || user.userId || user._id || user.sub || null;
+}
+
+function buildSlug(title) {
+  const base = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 60);
+  return `${base || "project"}-${crypto.randomBytes(3).toString("hex")}`;
+}
+
+function normalizeArchiveEntryPath(rawName) {
+  if (!rawName || typeof rawName !== "string") return null;
+  if (rawName.startsWith("/") || rawName.startsWith("\\") || /^[a-zA-Z]:/.test(rawName)) {
+    return null;
+  }
+  const posixPath = rawName.replace(/\\/g, "/");
+  const normalized = path.posix.normalize(posixPath);
+  if (
+    normalized === "." ||
+    normalized.startsWith("..") ||
+    normalized.includes("/../")
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function isSymlinkEntry(entry) {
+  // Unix mode in externalFileAttributes upper 16 bits; symlink is 0o120000
+  const unixMode = (entry.externalFileAttributes >>> 16) & 0o170000;
+  return unixMode === 0o120000;
+}
+
+function inspectZipArchive(buffer) {
+  return new Promise((resolve, reject) => {
+    yauzl.fromBuffer(buffer, { lazyEntries: true }, (err, zipfile) => {
+      if (err) {
+        return reject(
+          Object.assign(new Error("Invalid or corrupted ZIP archive"), { statusCode: 400 })
+        );
+      }
+
+      let uncompressedTotal = 0;
+      const fileList = [];
+      const warnings = [];
+      let packageJson = null;
+      let readmeExcerpt = "";
+
+      zipfile.readEntry();
+
+      zipfile.on("entry", (entry) => {
+        if (isSymlinkEntry(entry)) {
+          zipfile.close();
+          return reject(
+            Object.assign(new Error("Symbolic links are not allowed in project archives"), {
+              statusCode: 400,
+            })
+          );
+        }
+
+        const safePath = normalizeArchiveEntryPath(entry.fileName);
+        if (!safePath) {
+          zipfile.close();
+          return reject(
+            Object.assign(
+              new Error(`Unsafe archive path rejected: ${entry.fileName}`),
+              { statusCode: 400 }
+            )
+          );
+        }
+
+        if (/\/$/.test(entry.fileName)) {
+          zipfile.readEntry();
+          return;
+        }
+
+        const segments = safePath.split("/");
+        if (segments.some((seg) => IGNORED_PATH_SEGMENTS.includes(seg))) {
+          warnings.push(`Skipped dependency/build directory entry: ${safePath}`);
+          zipfile.readEntry();
+          return;
+        }
+
+        uncompressedTotal += Number(entry.uncompressedSize) || 0;
+        if (uncompressedTotal > MAX_UNCOMPRESSED_BYTES) {
+          zipfile.close();
+          return reject(
+            Object.assign(new Error("Uncompressed archive size exceeds limit"), {
+              statusCode: 413,
+            })
+          );
+        }
+
+        fileList.push(safePath);
+
+        const baseName = path.posix.basename(safePath);
+        if (/^\.env(\..+)?$/i.test(baseName) && !/\.example$/i.test(baseName)) {
+          warnings.push(`Environment file detected in archive: ${safePath}`);
+        }
+
+        const shouldRead =
+          safePath === "package.json" ||
+          safePath.endsWith("/package.json") ||
+          /^readme\.md$/i.test(baseName) ||
+          (Number(entry.uncompressedSize) || 0) <= MAX_READ_BYTES;
+
+        if (!shouldRead) {
+          zipfile.readEntry();
+          return;
+        }
+
+        zipfile.openReadStream(entry, (streamErr, stream) => {
+          if (streamErr) {
+            zipfile.close();
+            return reject(streamErr);
+          }
+
+          const chunks = [];
+          let readSoFar = 0;
+
+          stream.on("data", (chunk) => {
+            if (readSoFar + chunk.length <= MAX_READ_BYTES) {
+              chunks.push(chunk);
+              readSoFar += chunk.length;
+            }
+          });
+
+          stream.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+
+            for (const rule of SECRET_RULES) {
+              if (rule.regex.test(text)) {
+                warnings.push(`Potential ${rule.label} detected in ${safePath}`);
+              }
+            }
+
+            if (baseName === "package.json" && !packageJson) {
+              try {
+                packageJson = JSON.parse(text);
+              } catch {
+                warnings.push(`Invalid JSON in ${safePath}`);
+              }
+            } else if (/^readme\.md$/i.test(baseName) && !readmeExcerpt) {
+              readmeExcerpt = text.slice(0, 4000);
+            }
+
+            zipfile.readEntry();
+          });
+
+          stream.on("error", (readErr) => {
+            zipfile.close();
+            reject(readErr);
+          });
+        });
+      });
+
+      zipfile.on("end", () => {
+        const detected = detectFramework(fileList, packageJson);
+        resolve({
+          fileCount: fileList.length,
+          sampleFiles: fileList.slice(0, 100),
+          packageJson,
+          readmeExcerpt,
+          warnings,
+          ...detected,
+        });
+      });
+
+      zipfile.on("error", (zipErr) => reject(zipErr));
+    });
+  });
+}
+
+function detectFramework(files, pkg) {
+  const deps = {
+    ...(pkg?.dependencies || {}),
+    ...(pkg?.devDependencies || {}),
+  };
+  const stack = new Set();
+
+  if (deps.react || deps["react-dom"]) stack.add("React");
+  if (deps.next) stack.add("Next.js");
+  if (deps.vite) stack.add("Vite");
+  if (deps.tailwindcss) stack.add("Tailwind CSS");
+  if (deps.typescript) stack.add("TypeScript");
+  if (deps.express) stack.add("Express");
+  if (deps.mongoose || deps.mongodb) stack.add("MongoDB");
+
+  const hasReact = Boolean(deps.react || deps["react-dom"]);
+  const hasExpress = Boolean(deps.express);
+  const hasMongo = Boolean(deps.mongoose || deps.mongodb);
+  const hasHtml = files.some((f) => f.toLowerCase().endsWith(".html"));
+
+  let detectedFramework = "Web Project";
+  let suggestedCategory = "websites";
+
+  if (deps.next) {
+    detectedFramework = "Next.js";
+    suggestedCategory = "saas";
+  } else if (hasReact && hasExpress && hasMongo) {
+    detectedFramework = "MERN Stack";
+    suggestedCategory = "mern";
+  } else if (hasReact) {
+    detectedFramework = deps.vite ? "React + Vite" : "React";
+    suggestedCategory = "dashboards";
+  } else if (hasExpress) {
+    detectedFramework = "Node.js / Express";
+    suggestedCategory = "other";
+  } else if (hasHtml) {
+    detectedFramework = "HTML/CSS/JS";
+    stack.add("HTML5");
+    stack.add("CSS3");
+    stack.add("JavaScript");
+    suggestedCategory = "websites";
+  }
+
+  return {
+    detectedFramework,
+    suggestedCategory,
+    techStack: Array.from(stack),
+  };
+}
+
+async function generateAiDraft(inspection) {
+  const aiUrl = process.env.AGENT_AI_SERVICE_URL;
+  if (!aiUrl || typeof fetch !== "function") {
+    return null;
+  }
+
+  const prompt = [
+    "You are helping a developer publish a software project to a developer marketplace.",
+    "Based on the inspected files and detected stack below, return ONLY a JSON object with keys:",
+    '"title", "shortSummary", "description", "techStack" (string[]), "features" (string[]), "readmeMd".',
+    `Framework: ${inspection.detectedFramework}`,
+    `Detected stack: ${inspection.techStack.join(", ") || "None"}`,
+    `Sample files: ${inspection.sampleFiles.join(", ")}`,
+    inspection.packageJson?.name ? `Package name: ${inspection.packageJson.name}` : "",
+    inspection.packageJson?.description ? `Package description: ${inspection.packageJson.description}` : "",
+    inspection.readmeExcerpt ? `Existing README excerpt:\n${inspection.readmeExcerpt}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const response = await fetch(`${aiUrl.replace(/\/$/, "")}/generate-metadata`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt }),
+  });
+
+  if (!response.ok) {
+    return null;
+  }
+
+  const data = await response.json();
+  const candidate = data?.data || data?.suggestion || data;
+  if (typeof candidate === "string") {
+    const cleaned = candidate.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+    return JSON.parse(cleaned);
+  }
+  return candidate && typeof candidate === "object" ? candidate : null;
+}
+
+/**
+ * Future-compatible GitHub importer adapter hook.
+ * Wire your GitHub archive/API fetcher here without changing route contracts.
+ */
+async function importFromGithubHook({ repoUrl, branch }) {
+  if (!process.env.GITHUB_IMPORTER_URL || typeof fetch !== "function") {
+    throw Object.assign(
+      new Error("GitHub repository import is not configured yet. Please upload a ZIP archive."),
+      { statusCode: 501, code: "GITHUB_IMPORT_NOT_CONFIGURED" }
+    );
+  }
+
+  const res = await fetch(`${process.env.GITHUB_IMPORTER_URL.replace(/\/$/, "")}/archive`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repoUrl, branch: branch || "main" }),
+  });
+
+  if (!res.ok) {
+    throw Object.assign(new Error("Failed to fetch archive from GitHub importer"), {
+      statusCode: 502,
+    });
+  }
+
+  const arrayBuffer = await res.arrayBuffer();
+  return Buffer.from(arrayBuffer);
+}
+
+/**
+ * Calls your project service to export an owned VibeSite Studio project into a bundle buffer.
+ */
+async function exportStudioProjectBundle({ studioProjectId, userId, cookieHeader }) {
+  const projectUrl = process.env.PROJECT_SERVICE_URL;
+  if (!projectUrl || typeof fetch !== "function") {
+    throw Object.assign(new Error("PROJECT_SERVICE_URL is not configured"), {
+      statusCode: 503,
+    });
+  }
+
+  const res = await fetch(
+    `${projectUrl.replace(/\/$/, "")}/api/projects/${encodeURIComponent(studioProjectId)}/export-bundle`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        "x-user-id": String(userId),
+      },
+      body: JSON.stringify({ userId }),
+    }
+  );
+
+  if (!res.ok) {
+    const status = res.status === 404 || res.status === 403 ? res.status : 502;
+    throw Object.assign(
+      new Error("Unable to export VibeSite Studio project for marketplace publishing"),
+      { statusCode: status }
+    );
+  }
+
+  const arrayBuffer = await res.arrayBuffer();
+  return Buffer.from(arrayBuffer);
+}
+
+/**
+ * Stores a private source bundle reference via your configured storage adapter.
+ * Defaults to a namespaced private key when an external storage uploader isn't attached.
+ */
+async function storePrivateBundle({ sellerId, listingSlug, version, buffer }) {
+  const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+  const safeVersion = version.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const bundleKey = `private-bundles/${sellerId}/${listingSlug}/v${safeVersion}-${Date.now()}.zip`;
+
+  if (typeof globalThis.marketplaceStorage?.uploadPrivateBundle === "function") {
+    await globalThis.marketplaceStorage.uploadPrivateBundle({
+      key: bundleKey,
+      buffer,
+      sha256,
+    });
+  }
+
+  return {
+    sourceBundleKey: bundleKey,
+    fileSizeBytes: buffer.length,
+    sha256,
+  };
+}
+
+// METHOD 1: Publish directly from an existing VibeSite Studio project
+export async function publishFromStudio(req, res, next) {
+  try {
+    const userId = resolveUserId(req.user);
+    const { studioProjectId, ...restBody } = req.body || {};
+
+    if (!studioProjectId) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "MISSING_PROJECT_ID", message: "studioProjectId is required" },
+      });
+    }
+
+    const parsed = publishMetadataSchema.safeParse(restBody);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Invalid listing details",
+          details: parsed.error.flatten(),
+        },
+      });
+    }
+
+    const bundleBuffer = await exportStudioProjectBundle({
+      studioProjectId,
+      userId,
+      cookieHeader: req.header("cookie") || "",
+    });
+
+    if (!bundleBuffer || bundleBuffer.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "EMPTY_BUNDLE", message: "Exported project archive is empty" },
+      });
+    }
+
+    const inspection = await inspectZipArchive(bundleBuffer);
+    const slug = buildSlug(parsed.data.title);
+    const stored = await storePrivateBundle({
+      sellerId: userId,
+      listingSlug: slug,
+      version: parsed.data.version,
+      buffer: bundleBuffer,
+    });
+
+    const initialStatus = parsed.data.submitForApproval ? "pending_approval" : "draft";
+
+    const listing = await MarketplaceListing.create({
+      sellerId: userId,
+      sellerName: req.user?.name || req.user?.username || req.user?.email || "",
+      publishMethod: "studio_project",
+      sourceStudioProjectId: studioProjectId,
+      title: parsed.data.title,
+      slug,
+      shortSummary: parsed.data.shortSummary,
+      description: parsed.data.description,
+      readmeMd: parsed.data.readmeMd,
+      setupInstructionsMd: parsed.data.setupInstructionsMd,
+      category: parsed.data.category,
+      detectedFramework: inspection.detectedFramework,
+      techStack: parsed.data.techStack.length ? parsed.data.techStack : inspection.techStack,
+      features: parsed.data.features,
+      requirements: parsed.data.requirements,
+      pricingType: parsed.data.pricingType,
+      priceAmount: parsed.data.pricingType === "free" ? 0 : parsed.data.priceAmount,
+      currency: parsed.data.currency,
+      licenceType: parsed.data.licenceType,
+      demoUrl: parsed.data.demoUrl,
+      thumbnailUrl: parsed.data.thumbnailUrl,
+      screenshots: parsed.data.screenshots,
+      status: initialStatus,
+    });
+
+    const versionDoc = await MarketplaceProjectVersion.create({
+      listingId: listing._id,
+      sellerId: userId,
+      version: parsed.data.version,
+      changelog: parsed.data.changelog || "Published from VibeSite Studio",
+      sourceBundleKey: stored.sourceBundleKey,
+      fileSizeBytes: stored.fileSizeBytes,
+      sha256: stored.sha256,
+      detectedFramework: inspection.detectedFramework,
+      detectedStack: listing.techStack,
+      securityScan: {
+        passed: !inspection.warnings.some((w) => w.startsWith("Potential ")),
+        warnings: inspection.warnings,
+        scannedAt: new Date(),
+      },
+      status: initialStatus,
+    });
+
+    listing.activeVersionId = versionDoc._id;
+    await listing.save();
+
+    const safeVersion = await MarketplaceProjectVersion.findById(versionDoc._id).lean();
+
+    return res.status(201).json({
+      success: true,
+      listing,
+      version: safeVersion,
+      warnings: inspection.warnings,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+// METHOD 2A: Inspect uploaded ZIP + generate AI metadata preview (no code execution)
+export async function inspectLocalArchive(req, res, next) {
+  try {
+    if (!req.file?.buffer) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "ARCHIVE_REQUIRED", message: "Please upload a project .zip file" },
+      });
+    }
+
+    const inspection = await inspectZipArchive(req.file.buffer);
+    let aiSuggestion = null;
+
+    try {
+      aiSuggestion = await generateAiDraft(inspection);
+    } catch {
+      aiSuggestion = null;
+    }
+
+    return res.json({
+      success: true,
+      inspection: {
+        fileCount: inspection.fileCount,
+        detectedFramework: inspection.detectedFramework,
+        suggestedCategory: inspection.suggestedCategory,
+        techStack: inspection.techStack,
+        warnings: inspection.warnings,
+      },
+      aiSuggestion,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+// METHOD 2B: Publish from local ZIP archive (or GitHub importer hook)
+export async function publishFromLocal(req, res, next) {
+  try {
+    const userId = resolveUserId(req.user);
+    let rawMeta = req.body?.metadata ?? req.body;
+    if (typeof rawMeta === "string") {
+      rawMeta = JSON.parse(rawMeta);
+    }
+
+    const parsed = publishMetadataSchema.safeParse(rawMeta);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Invalid listing details",
+          details: parsed.error.flatten(),
+        },
+      });
+    }
+
+    let bundleBuffer = req.file?.buffer || null;
+    let publishMethod = "local_upload";
+    let githubSource = undefined;
+
+    if (!bundleBuffer && rawMeta?.githubRepoUrl) {
+      publishMethod = "github_import";
+      githubSource = {
+        repoUrl: String(rawMeta.githubRepoUrl).trim(),
+        branch: String(rawMeta.githubBranch || "main").trim(),
+        commitSha: "",
+      };
+      bundleBuffer = await importFromGithubHook(githubSource);
+    }
+
+    if (!bundleBuffer || bundleBuffer.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: "ARCHIVE_REQUIRED",
+          message: "A valid .zip archive is required to publish",
+        },
+      });
+    }
+
+    const inspection = await inspectZipArchive(bundleBuffer);
+    const slug = buildSlug(parsed.data.title);
+    const stored = await storePrivateBundle({
+      sellerId: userId,
+      listingSlug: slug,
+      version: parsed.data.version,
+      buffer: bundleBuffer,
+    });
+
+    const initialStatus = parsed.data.submitForApproval ? "pending_approval" : "draft";
+
+    const listing = await MarketplaceListing.create({
+      sellerId: userId,
+      sellerName: req.user?.name || req.user?.username || req.user?.email || "",
+      publishMethod,
+      githubSource,
+      title: parsed.data.title,
+      slug,
+      shortSummary: parsed.data.shortSummary,
+      description: parsed.data.description,
+      readmeMd: parsed.data.readmeMd,
+      setupInstructionsMd: parsed.data.setupInstructionsMd,
+      category: parsed.data.category,
+      detectedFramework: inspection.detectedFramework,
+      techStack: parsed.data.techStack.length ? parsed.data.techStack : inspection.techStack,
+      features: parsed.data.features,
+      requirements: parsed.data.requirements,
+      pricingType: parsed.data.pricingType,
+      priceAmount: parsed.data.pricingType === "free" ? 0 : parsed.data.priceAmount,
+      currency: parsed.data.currency,
+      licenceType: parsed.data.licenceType,
+      demoUrl: parsed.data.demoUrl,
+      thumbnailUrl: parsed.data.thumbnailUrl,
+      screenshots: parsed.data.screenshots,
+      status: initialStatus,
+    });
+
+    const versionDoc = await MarketplaceProjectVersion.create({
+      listingId: listing._id,
+      sellerId: userId,
+      version: parsed.data.version,
+      changelog: parsed.data.changelog || "Initial version upload",
+      sourceBundleKey: stored.sourceBundleKey,
+      fileSizeBytes: stored.fileSizeBytes,
+      sha256: stored.sha256,
+      detectedFramework: inspection.detectedFramework,
+      detectedStack: listing.techStack,
+      securityScan: {
+        passed: !inspection.warnings.some((w) => w.startsWith("Potential ")),
+        warnings: inspection.warnings,
+        scannedAt: new Date(),
+      },
+      status: initialStatus,
+    });
+
+    listing.activeVersionId = versionDoc._id;
+    await listing.save();
+
+    const safeVersion = await MarketplaceProjectVersion.findById(versionDoc._id).lean();
+
+    return res.status(201).json({
+      success: true,
+      listing,
+      version: safeVersion,
+      warnings: inspection.warnings,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
