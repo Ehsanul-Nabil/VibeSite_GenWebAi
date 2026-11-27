@@ -13,8 +13,10 @@ import {
   reviseProject,
 } from "../services/ai.js";
 import { runAutonomousVerifyAndRepair } from "../services/autonomousAgent.js";
-
-
+import {
+  publishProjectEvent,
+  subscribeProjectEvents,
+} from "../services/streamBus.js";
 
 const EXECUTOR_URL = process.env.EXECUTOR_SERVICE_URL || "http://localhost:4004";
 
@@ -22,6 +24,75 @@ function hashContent(content) {
   return crypto.createHash("md5").update(content).digest("hex").slice(0, 12);
 }
 
+function createStreamCallbacks(projectId, chunkThrottleMs = 120) {
+  const lastChunkAtByFile = new Map();
+
+  return {
+    onFileChunk: async (filePath, partialCode) => {
+      const cleanPath = filePath?.startsWith("/") ? filePath : `/${filePath || ""}`;
+      if (!cleanPath || cleanPath === "/") return;
+
+      const now = Date.now();
+      const prev = lastChunkAtByFile.get(cleanPath) || 0;
+      if (now - prev < chunkThrottleMs) return;
+      lastChunkAtByFile.set(cleanPath, now);
+
+      publishProjectEvent(projectId, "file:chunk", {
+        path: cleanPath,
+        content: partialCode,
+      });
+    },
+    clearChunkTimer: (filePath) => {
+      if (!filePath) return;
+      const cleanPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
+      lastChunkAtByFile.delete(cleanPath);
+    },
+  };
+}
+
+// GET /api/projects/:id/stream
+// Server-Sent Events stream for real-time plan, file start, file chunk, and file complete events
+export function streamProjectEvents(req, res) {
+  const { id } = req.params;
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+
+  res.write("event: connected\n");
+  res.write(
+    `data: ${JSON.stringify({ projectId: id, connectedAt: Date.now() })}\n\n`
+  );
+
+  const unsubscribe = subscribeProjectEvents(id, (msg) => {
+    try {
+      res.write(`event: ${msg.event}\n`);
+      res.write(`data: ${JSON.stringify(msg.payload)}\n\n`);
+    } catch {
+      // Ignore write errors if client disconnected
+    }
+  });
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(`: keepalive ${Date.now()}\n\n`);
+    } catch {
+      clearInterval(keepAlive);
+      unsubscribe();
+    }
+  }, 15000);
+
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    unsubscribe();
+    res.end();
+  });
+}
 
 async function resumeIncompleteProject({
   prompt,
@@ -30,6 +101,7 @@ async function resumeIncompleteProject({
   entities = [],
   apiEndpoints = [],
   onFileStart,
+  onFileChunk,
   onFileComplete,
 }) {
   const remainingFiles = planFiles.filter((fileItem) => {
@@ -70,6 +142,7 @@ async function resumeIncompleteProject({
 
   const built = await buildMernFromPlan(partialPlan, prompt, {
     onFileStart,
+    onFileChunk,
     onFileComplete: async (filePath, code) => {
       if (typeof onFileComplete === "function") {
         await onFileComplete(filePath, code);
@@ -184,6 +257,8 @@ export async function createProject(req, res) {
 
 // Background worker to progressively generate Full-Stack MERN files in real time
 async function runBackgroundGeneration(projectId, prompt) {
+  const { onFileChunk, clearChunkTimer } = createStreamCallbacks(projectId);
+
   try {
     console.log(`[Background AI] Starting LangGraph generation for project ${projectId}`);
     const result = await generateProject(prompt, {
@@ -220,6 +295,12 @@ async function runBackgroundGeneration(projectId, prompt) {
             },
           },
         });
+
+        publishProjectEvent(projectId, "plan", {
+          plan,
+          name: plan.projectName || "Generated Project",
+          files: initialFiles,
+        });
       },
 
       onFileStart: async (path) => {
@@ -227,9 +308,13 @@ async function runBackgroundGeneration(projectId, prompt) {
         await Project.findByIdAndUpdate(projectId, {
           currentFile: path,
         });
+        publishProjectEvent(projectId, "file:start", { path });
       },
 
+      onFileChunk,
+
       onFileComplete: async (path, code) => {
+        clearChunkTimer(path);
         console.log(`[Background AI] Finished file ${path} for project ${projectId}`);
         const proj = await Project.findById(projectId);
         if (proj) {
@@ -249,6 +334,10 @@ async function runBackgroundGeneration(projectId, prompt) {
           });
           await proj.save();
         }
+        publishProjectEvent(projectId, "file:complete", {
+          path,
+          content: code,
+        });
       },
     });
 
@@ -275,6 +364,10 @@ async function runBackgroundGeneration(projectId, prompt) {
       });
 
       await project.save();
+      publishProjectEvent(projectId, "generation:complete", {
+        status: "completed",
+        version: project.version,
+      });
 
       console.log(`[Background AI] Successfully generated project ${projectId}`);
 
@@ -294,7 +387,6 @@ async function runBackgroundGeneration(projectId, prompt) {
       failedProj.currentFile = null;
       failedProj.error = err.message;
 
-      // Mark any unfinished placeholder files so they don't appear stuck waiting
       const updatedFiles = { ...(failedProj.files || {}) };
       for (const fPath of Object.keys(updatedFiles)) {
         if (!failedProj.filesGenerated.includes(fPath)) {
@@ -313,6 +405,10 @@ async function runBackgroundGeneration(projectId, prompt) {
       });
       await failedProj.save();
     }
+    publishProjectEvent(projectId, "generation:error", {
+      status: "failed",
+      error: err.message,
+    });
   }
 }
 
@@ -654,12 +750,19 @@ export async function approveAndBuildProject(req, res) {
       return res.status(404).json({ error: "Project not found" });
     }
 
+    const projectIdStr = project._id.toString();
+    const { onFileChunk, clearChunkTimer } = createStreamCallbacks(projectIdStr);
+
     project.status = "generating";
     project.messages.push({
       role: "assistant",
       content: "Approved! Building your Full-Stack Express + MongoDB backend and React frontend...",
     });
     await project.save();
+    publishProjectEvent(projectIdStr, "status", {
+      status: "generating",
+      currentFile: null,
+    });
 
     const approvedPlan = {
       projectName: project.name,
@@ -682,8 +785,11 @@ export async function approveAndBuildProject(req, res) {
         const result = await buildMernFromPlan(approvedPlan, fullPrompt, {
           onFileStart: async (path) => {
             await Project.findByIdAndUpdate(project._id, { currentFile: path });
+            publishProjectEvent(projectIdStr, "file:start", { path });
           },
+          onFileChunk,
           onFileComplete: async (path, code) => {
+            clearChunkTimer(path);
             await Project.findByIdAndUpdate(project._id, {
               $set: {
                 [`files.${path}`]: { content: code, hash: hashContent(code) },
@@ -697,6 +803,10 @@ export async function approveAndBuildProject(req, res) {
                   timestamp: new Date(),
                 },
               },
+            });
+            publishProjectEvent(projectIdStr, "file:complete", {
+              path,
+              content: code,
             });
           },
         });
@@ -724,6 +834,10 @@ export async function approveAndBuildProject(req, res) {
               },
             },
           });
+          publishProjectEvent(projectIdStr, "status", {
+            status: "testing",
+            currentFile: "Syncing sandbox & installing dependencies...",
+          });
 
           const { data: syncData } = await axios.post(
             `${EXECUTOR_URL}/sandboxes/${project._id}/sync`,
@@ -745,13 +859,18 @@ export async function approveAndBuildProject(req, res) {
           };
 
           const verification = await runAutonomousVerifyAndRepair({
-            projectId: project._id.toString(),
+            projectId: projectIdStr,
             goal: `${project.name}: ${project.description}`,
             hasServer,
             hasClient,
             onToolEvent: async (evt) => {
+              const detailFile = `[${evt.tool}] ${evt.detail}`;
               await Project.findByIdAndUpdate(project._id, {
-                currentFile: `[${evt.tool}] ${evt.detail}`,
+                currentFile: detailFile,
+              });
+              publishProjectEvent(projectIdStr, "status", {
+                status: "testing",
+                currentFile: detailFile,
               });
             },
           });
@@ -770,6 +889,10 @@ export async function approveAndBuildProject(req, res) {
                   timestamp: new Date(),
                 },
               },
+            });
+            publishProjectEvent(projectIdStr, "status", {
+              status: "awaiting_approval",
+              currentFile: null,
             });
             return;
           }
@@ -802,6 +925,12 @@ export async function approveAndBuildProject(req, res) {
             timestamp: new Date(),
           });
           await updated.save();
+
+          publishProjectEvent(projectIdStr, "generation:complete", {
+            status: "completed",
+            version: updated.version,
+            sandboxUrls: updated.sandboxUrls,
+          });
 
           await publishToQueue("credits.deduct", {
             eventId: `project-generation-${updated._id}-v${updated.version}`,
@@ -837,6 +966,10 @@ export async function approveAndBuildProject(req, res) {
           });
           await failedBuild.save();
         }
+        publishProjectEvent(projectIdStr, "generation:error", {
+          status: "failed",
+          error: buildErr.message,
+        });
       }
     })();
 
@@ -862,6 +995,9 @@ export async function reviseProjectEndpoint(req, res) {
     });
 
     if (!project) return res.status(404).json({ error: "Project not found" });
+
+    const projectIdStr = project._id.toString();
+    const { onFileChunk, clearChunkTimer } = createStreamCallbacks(projectIdStr);
 
     const hasUnfinishedFiles =
       project.status === "failed" ||
@@ -894,8 +1030,11 @@ export async function reviseProjectEndpoint(req, res) {
             apiEndpoints: project.apiEndpoints || [],
             onFileStart: async (filePath) => {
               await Project.findByIdAndUpdate(project._id, { currentFile: filePath });
+              publishProjectEvent(projectIdStr, "file:start", { path: filePath });
             },
+            onFileChunk,
             onFileComplete: async (filePath, code) => {
+              clearChunkTimer(filePath);
               const fresh = await Project.findById(project._id);
               if (fresh) {
                 fresh.files = {
@@ -914,6 +1053,10 @@ export async function reviseProjectEndpoint(req, res) {
                 });
                 await fresh.save();
               }
+              publishProjectEvent(projectIdStr, "file:complete", {
+                path: filePath,
+                content: code,
+              });
             },
           });
 
@@ -946,6 +1089,11 @@ export async function reviseProjectEndpoint(req, res) {
             });
             await finalized.save();
 
+            publishProjectEvent(projectIdStr, "generation:complete", {
+              status: "completed",
+              version: finalized.version,
+            });
+
             // Sync completed files to Executor sandbox (Docker or Local fallback)
             await axios
               .post(
@@ -968,6 +1116,10 @@ export async function reviseProjectEndpoint(req, res) {
                 timestamp: new Date(),
               },
             },
+          });
+          publishProjectEvent(projectIdStr, "generation:error", {
+            status: "failed",
+            error: resumeErr.message,
           });
         }
       })();
@@ -1038,7 +1190,7 @@ export async function reviseProjectEndpoint(req, res) {
           );
 
           const check = await runAutonomousVerifyAndRepair({
-            projectId: project._id.toString(),
+            projectId: projectIdStr,
             goal: `Verify revision: ${prompt}`,
             hasServer,
             hasClient,
@@ -1068,6 +1220,11 @@ export async function reviseProjectEndpoint(req, res) {
             content: `${rev.description || "Applied your requested updates."}${verifyNote}`,
           });
           await refreshed.save();
+
+          publishProjectEvent(projectIdStr, "generation:complete", {
+            status: "completed",
+            version: refreshed.version,
+          });
         }
       } catch (err) {
         console.error("[Revise Error]:", err);
@@ -1117,24 +1274,24 @@ services:
     image: mongo:7
     restart: unless-stopped
     volumes:
-      - mongo_data:/data/db
+- mongo_data:/data/db
 
   server:
     build: ./server
     ports:
-      - "5000:5000"
+- "5000:5000"
     environment:
-      - PORT=5000
-      - MONGODB_URI=mongodb://mongo:27017/${project.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}
+- PORT=5000
+- MONGODB_URI=mongodb://mongo:27017/${project.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}
     depends_on:
-      - mongo
+- mongo
 
   client:
     build: ./client
     ports:
-      - "5173:5173"
+- "5173:5173"
     depends_on:
-      - server
+- server
 
 volumes:
   mongo_data:
@@ -1159,7 +1316,6 @@ ${project.description}
     return res.status(500).json({ error: err.message });
   }
 }
-
 
 // POST /api/projects/:id/export-bundle
 // Builds and streams a .zip archive of project files for Marketplace publishing
@@ -1212,8 +1368,8 @@ export async function exportProjectBundle(req, res) {
         typeof entry === "string"
           ? entry
           : entry instanceof Map
-          ? entry.get("content") ?? ""
-          : entry?.content ?? "";
+            ? entry.get("content") ?? ""
+            : entry?.content ?? "";
 
       zip.file(cleanPath, content);
       fileCount += 1;

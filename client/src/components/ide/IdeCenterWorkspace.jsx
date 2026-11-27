@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import { SandpackProvider, SandpackPreview } from "@codesandbox/sandpack-react";
 import { Sparkles } from "lucide-react";
+import { useAnimatedCodeStream } from "../../hooks/useAnimatedCodeStream";
 import SandboxTerminal from "./SandboxTerminal";
 import DatabasePanel from "./DatabasePanel";
 
@@ -18,6 +19,8 @@ export default function IdeCenterWorkspace({
   projectId,
   gatewayUrl,
   files,
+  streamingFiles = {},
+  isStreamConnected = false,
   openTabs,
   activeFile,
   centerTab,
@@ -30,11 +33,26 @@ export default function IdeCenterWorkspace({
   onRestartSandboxServers,
 }) {
   const editorRef = useRef(null);
+  const streamScrollRef = useRef(null);
   const draggingRef = useRef(false);
   const [selectedSnippet, setSelectedSnippet] = useState("");
   const [inlineInstruction, setInlineInstruction] = useState("");
   const [applyingInline, setApplyingInline] = useState(false);
   const [terminalHeight, setTerminalHeight] = useState(240);
+
+  const rawActiveCode = useMemo(() => {
+    const entry = files?.[activeFile];
+    if (typeof entry === "string") return entry;
+    return entry?.content || "";
+  }, [files, activeFile]);
+
+  const isActiveStreaming = Boolean(streamingFiles?.[activeFile]);
+  const animatedCode = useAnimatedCodeStream(rawActiveCode, isActiveStreaming);
+
+  useEffect(() => {
+    if (!isActiveStreaming || !streamScrollRef.current) return;
+    streamScrollRef.current.scrollTop = streamScrollRef.current.scrollHeight;
+  }, [animatedCode, isActiveStreaming]);
 
   useEffect(() => {
     const handleMouseMove = (e) => {
@@ -79,17 +97,18 @@ export default function IdeCenterWorkspace({
 </html>`,
     };
 
-    const hasClientPrefix = Object.keys(files).some((p) => p.startsWith("/client/"));
+    const hasClientPrefix = Object.keys(files || {}).some((p) => p.startsWith("/client/"));
     let deps = {};
 
-    for (const [path, content] of Object.entries(files)) {
+    for (const [path, content] of Object.entries(files || {})) {
       if (path.startsWith("/server/")) continue;
 
+      const fileContent = typeof content === "string" ? content : content?.content || "";
       const spPath = hasClientPrefix ? path.replace(/^\/client/, "") : path;
 
       if (spPath === "/package.json") {
         try {
-          const parsed = JSON.parse(content);
+          const parsed = JSON.parse(fileContent);
           deps = parsed.dependencies || {};
         } catch {
           // Ignore malformed package.json
@@ -98,7 +117,7 @@ export default function IdeCenterWorkspace({
       }
 
       if (spPath && spPath !== "/public/index.html") {
-        mapped[spPath] = content;
+        mapped[spPath] = fileContent;
       }
     }
 
@@ -123,28 +142,34 @@ export default function IdeCenterWorkspace({
         {centerTab === "code" && (
           <div className="h-full flex flex-col">
             <div className="flex items-center bg-zinc-900 border-b border-zinc-800 overflow-x-auto">
-              {openTabs.map((tabPath) => (
-                <div
-                  key={tabPath}
-                  onClick={() => onSelectTab(tabPath)}
-                  className={`flex items-center gap-2 px-3 py-2 text-xs font-mono border-r border-zinc-800 cursor-pointer ${
-                    activeFile === tabPath
-                      ? "bg-zinc-950 text-indigo-300 border-t-2 border-t-indigo-500"
-                      : "text-zinc-500 hover:text-zinc-300"
-                  }`}
-                >
-                  <span>{tabPath}</span>
-                  <button
-                    onClick={(e) => onCloseTab(e, tabPath)}
-                    className="hover:text-rose-400"
+              {openTabs.map((tabPath) => {
+                const tabStreaming = Boolean(streamingFiles?.[tabPath]);
+                return (
+                  <div
+                    key={tabPath}
+                    onClick={() => onSelectTab(tabPath)}
+                    className={`flex items-center gap-2 px-3 py-2 text-xs font-mono border-r border-zinc-800 cursor-pointer shrink-0 ${
+                      activeFile === tabPath
+                        ? "bg-zinc-950 text-indigo-300 border-t-2 border-t-indigo-500"
+                        : "text-zinc-500 hover:text-zinc-300"
+                    }`}
                   >
-                    ×
-                  </button>
-                </div>
-              ))}
+                    {tabStreaming && (
+                      <span className="inline-block w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+                    )}
+                    <span>{tabPath}</span>
+                    <button
+                      onClick={(e) => onCloseTab(e, tabPath)}
+                      className="hover:text-rose-400"
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
             </div>
 
-            {selectedSnippet && (
+            {selectedSnippet && !isActiveStreaming && (
               <form
                 onSubmit={handleInlineSubmit}
                 className="px-3 py-2 bg-indigo-950/60 border-b border-indigo-500/30 flex items-center gap-2"
@@ -167,28 +192,49 @@ export default function IdeCenterWorkspace({
               </form>
             )}
 
-            <div className="flex-1">
-              <Editor
-                height="100%"
-                theme="vs-dark"
-                path={activeFile}
-                language={getLanguage(activeFile)}
-                value={files[activeFile] || ""}
-                onChange={(val) => onUpdateFile(activeFile, val ?? "")}
-                onMount={(editor) => {
-                  editorRef.current = editor;
-                  editor.onDidChangeCursorSelection(() => {
-                    const sel = editor.getModel()?.getValueInRange(editor.getSelection());
-                    setSelectedSnippet(sel && sel.trim().length > 3 ? sel : "");
-                  });
-                }}
-                options={{
-                  fontSize: 13,
-                  minimap: { enabled: false },
-                  wordWrap: "on",
-                  automaticLayout: true,
-                }}
-              />
+            <div className="flex-1 overflow-hidden">
+              {isActiveStreaming ? (
+                <div
+                  ref={streamScrollRef}
+                  className="h-full overflow-auto bg-[#090d16] text-zinc-100 font-mono text-[13px] p-4 border-l-2 border-sky-400/70"
+                >
+                  <div className="flex items-center justify-between text-xs text-sky-300/90 pb-2 mb-3 border-b border-zinc-800/80">
+                    <span className="flex items-center gap-2">
+                      <span className="inline-block w-2 h-2 rounded-full bg-sky-400 animate-ping" />
+                      Streaming {activeFile} ({isStreamConnected ? "SSE live" : "syncing..."})
+                    </span>
+                    <span className="text-zinc-400">{animatedCode.length} chars</span>
+                  </div>
+                  <pre className="whitespace-pre-wrap break-words leading-relaxed">
+                    <code>{animatedCode}</code>
+                    <span className="inline-block w-2 h-4 ml-0.5 align-middle bg-sky-400 animate-pulse" />
+                  </pre>
+                </div>
+              ) : (
+                <Editor
+                  height="100%"
+                  theme="vs-dark"
+                  path={activeFile}
+                  language={getLanguage(activeFile)}
+                  value={rawActiveCode}
+                  onChange={(val) => onUpdateFile(activeFile, val ?? "")}
+                  onMount={(editor) => {
+                    editorRef.current = editor;
+                    editor.onDidChangeCursorSelection(() => {
+                      const sel = editor
+                        .getModel()
+                        ?.getValueInRange(editor.getSelection());
+                      setSelectedSnippet(sel && sel.trim().length > 3 ? sel : "");
+                    });
+                  }}
+                  options={{
+                    fontSize: 13,
+                    minimap: { enabled: false },
+                    wordWrap: "on",
+                    automaticLayout: true,
+                  }}
+                />
+              )}
             </div>
           </div>
         )}
