@@ -10,7 +10,7 @@ const ProjectCard = ({ project, onDelete }) => {
     <motion.div
       whileHover={{ y: -4 }}
       className="group relative p-5 rounded-2xl bg-[#0c121e]/90 border border-slate-800/90 shadow-xl flex flex-col justify-between hover:border-cyan-500/40 hover:shadow-[0_0_20px_rgba(6,182,212,0.1)] transition-all cursor-pointer backdrop-blur-md"
-      onClick={() => navigate(`/builder/${project._id}`)}
+      onClick={() => navigate(`/project/${project._id}`)}
     >
       <div>
         <div className="flex items-center justify-between mb-2.5">

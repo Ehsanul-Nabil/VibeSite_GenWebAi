@@ -220,6 +220,10 @@ function sanitizeJsonLikeText(raw = "") {
   }
 
   text = convertSingleQuotedJsonTokens(text);
+  // Quote unquoted JS expressions like Date.now / new Date() inside JSON values
+  text = text.replace(/:\s*Date\.now\s*\(\s*\)/g, ': "Date.now"');
+  text = text.replace(/:\s*Date\.now\b/g, ': "Date.now"');
+  text = text.replace(/:\s*new Date\s*\([^)]*\)/g, ': "Date.now"');
   text = escapeControlCharsInStrings(text);
   text = text.replace(/,\s*([}\]])/g, "$1");
 
@@ -487,6 +491,19 @@ const MernGraphState = Annotation.Root({
 // Node 1: Multi-Mode Software Architect (Mode A: Frontend, Mode B: MERN, Mode C: Custom Stack)
 async function architectNode(state) {
   throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
+
+  const cleanPrompt = String(state.prompt || "").trim();
+  if (
+    !cleanPrompt ||
+    /\[insert the user's website or application idea here\]|\[user description\]|\[your app idea\]/i.test(
+      cleanPrompt
+    )
+  ) {
+    throw new Error(
+      "Please provide a concrete application description instead of placeholder text before generating the architecture plan."
+    );
+  }
+
   console.log("[LangGraph:Architect] Planning project architecture...");
 
   if (state.callbacks?.onStatusMessage) {
@@ -509,7 +526,7 @@ async function architectNode(state) {
 
 Use valid double quotes for all JSON keys and string values. Do NOT wrap in markdown code fences or include any text outside the JSON.`
       ),
-      new HumanMessage(`Create the complete project architecture plan for:\n${state.prompt}`),
+      new HumanMessage(`Create the complete project architecture plan for:\n${cleanPrompt}`),
     ],
     {
       throttleMs: 120,
@@ -548,7 +565,7 @@ Use valid double quotes for all JSON keys and string values. Do NOT wrap in mark
   const normalized = {
     projectName: raw.projectName || raw.name || raw.title || "VibeSite App",
     projectDescription:
-      raw.projectDescription || raw.description || raw.summary || state.prompt,
+      raw.projectDescription || raw.description || raw.summary || cleanPrompt,
     generationMode: normalizedMode,
     isFullStack,
     stackConfig:
@@ -569,10 +586,25 @@ Use valid double quotes for all JSON keys and string values. Do NOT wrap in mark
             const [fName, fType] = f.split(":").map((s) => s.trim());
             return { name: fName || "field", type: fType || "String", required: false };
           }
+
+          let normalizedType = "String";
+          if (Array.isArray(f?.type)) {
+            const firstType = f.type[0];
+            const inner =
+              typeof firstType === "string"
+                ? firstType
+                : firstType?.name || firstType?.type || "String";
+            normalizedType = `[${inner}]`;
+          } else if (typeof f?.type === "string" && f.type.trim()) {
+            normalizedType = f.type.trim();
+          } else if (f?.type && typeof f.type === "object") {
+            normalizedType = f.type.name || f.type.type || "String";
+          }
+
           return {
-            name: f.name || "field",
-            type: f.type || "String",
-            required: Boolean(f.required),
+            name: f?.name || "field",
+            type: normalizedType,
+            required: Boolean(f?.required),
           };
         }),
       };
@@ -1265,8 +1297,6 @@ ${fullCode}
   throw lastError || new Error("Inline edit failed after retry.");
 }
 
-
-
 // --- 5. Human-in-the-Loop Discovery & Approved Build Exports ---
 
 export async function runDiscoveryTurn(
@@ -1370,7 +1400,6 @@ export async function planMernArchitecture(briefPrompt, callbacks = null) {
   });
   return state.plan;
 }
-
 
 export async function buildMernFromPlan(
   plan,
