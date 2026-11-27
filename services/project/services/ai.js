@@ -86,6 +86,129 @@ function extractTextContent(response) {
   return text;
 }
 
+function escapeControlCharsInStrings(raw = "") {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (inString) {
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+function convertSingleQuotedJsonTokens(raw = "") {
+  // Only convert single-quoted keys (e.g. 'projectName':) or single-quoted JSON string values
+  // after ':', '[', or ',' outside double-quoted strings, avoiding mid-word apostrophes.
+  let out = "";
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = !inDouble;
+      out += ch;
+      continue;
+    }
+
+    if (!inDouble && ch === "'") {
+      const prevNonWs = raw.slice(0, i).match(/(\S)\s*$/)?.[1] || "";
+      const looksLikeJsonDelimiter = ["{", "[", ",", ":"].includes(prevNonWs);
+
+      if (looksLikeJsonDelimiter) {
+        let j = i + 1;
+        let inner = "";
+        let innerEsc = false;
+        let closed = false;
+
+        while (j < raw.length) {
+          const c = raw[j];
+          if (innerEsc) {
+            inner += c;
+            innerEsc = false;
+            j++;
+            continue;
+          }
+          if (c === "\\") {
+            inner += c;
+            innerEsc = true;
+            j++;
+            continue;
+          }
+          if (c === "'") {
+            const afterQuote = raw.slice(j + 1).match(/^\s*(\S)/)?.[1] || "";
+            if ([":", ",", "]", "}"].includes(afterQuote) || j === raw.length - 1) {
+              closed = true;
+              break;
+            }
+          }
+          inner += c;
+          j++;
+        }
+
+        if (closed) {
+          const unescapedSingle = inner.replace(/\\'/g, "'");
+          const escapedDouble = unescapedSingle
+            .replace(/\\/g, "\\\\")
+            .replace(/"/g, '\\"')
+            .replace(/\n/g, "\\n")
+            .replace(/\r/g, "\\r")
+            .replace(/\t/g, "\\t");
+          out += `"${escapedDouble}"`;
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
 function sanitizeJsonLikeText(raw = "") {
   let text = String(raw).trim();
   text = text.replace(/^```(?:json)?\s*\n?/i, "").replace(/\n?```\s*$/i, "").trim();
@@ -96,14 +219,8 @@ function sanitizeJsonLikeText(raw = "") {
     text = text.slice(firstBrace, lastBrace + 1);
   }
 
-  // Convert single-quoted string literals into valid double-quoted JSON strings
-  text = text.replace(/'((?:\\.|[^'\\])*)'/g, (_, inner) => {
-    const unescapedSingle = inner.replace(/\\'/g, "'");
-    const escapedDouble = unescapedSingle.replace(/"/g, '\\"');
-    return `"${escapedDouble}"`;
-  });
-
-  // Remove trailing commas before closing braces or brackets
+  text = convertSingleQuotedJsonTokens(text);
+  text = escapeControlCharsInStrings(text);
   text = text.replace(/,\s*([}\]])/g, "$1");
 
   return text;
@@ -170,6 +287,21 @@ function repairTruncatedJson(raw = "") {
     return JSON.parse(text);
   } catch {
     return null;
+  }
+}
+
+function parseJsonWithFallback(rawText = "") {
+  const cleanedText = sanitizeJsonLikeText(extractTextContent({ content: rawText }));
+  try {
+    return { parsed: JSON.parse(cleanedText), cleanedText };
+  } catch (parseErr) {
+    const repaired = repairTruncatedJson(cleanedText);
+    if (repaired && typeof repaired === "object") {
+      return { parsed: repaired, cleanedText };
+    }
+    throw new Error(
+      `Architect returned invalid JSON (${parseErr.message}): ${cleanedText.slice(0, 200)}...`
+    );
   }
 }
 
@@ -375,7 +507,7 @@ async function architectNode(state) {
 - "seedData" (array of { "collection": string, "records": string[] })
 - "files" (array of { "path": string, "layer": "frontend" | "backend", "description": string })
 
-Do NOT wrap in markdown code fences or include any text outside the JSON.`
+Use valid double quotes for all JSON keys and string values. Do NOT wrap in markdown code fences or include any text outside the JSON.`
       ),
       new HumanMessage(`Create the complete project architecture plan for:\n${state.prompt}`),
     ],
@@ -394,21 +526,7 @@ Do NOT wrap in markdown code fences or include any text outside the JSON.`
 
   throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
 
-  const cleanedText = sanitizeJsonLikeText(extractTextContent({ content: streamedPlanText }));
-
-  let parsedJson;
-  try {
-    parsedJson = JSON.parse(cleanedText);
-  } catch (parseErr) {
-    const repaired = repairTruncatedJson(cleanedText);
-    if (repaired && typeof repaired === "object") {
-      parsedJson = repaired;
-    } else {
-      throw new Error(
-        `Architect returned invalid JSON (${parseErr.message}): ${cleanedText.slice(0, 200)}...`
-      );
-    }
-  }
+  const { parsed: parsedJson } = parseJsonWithFallback(streamedPlanText);
 
   const raw = parsedJson.plan && typeof parsedJson.plan === "object" ? parsedJson.plan : parsedJson;
 
@@ -843,7 +961,6 @@ export async function reviseProject(
     isCancelled: callbacks?.isCancelled,
     onAbortController: callbacks?.onAbortController,
     onChunk: async (accumulated) => {
-      // Stream human-readable progress / extracted description progressively
       const descMatch = accumulated.match(/"description"\s*:\s*"((?:\\.|[^"\\])*)/);
       if (callbacks?.onTextChunk) {
         const preview = descMatch
@@ -973,11 +1090,76 @@ ${currentCode || "// Empty file"}
 const InlineEditSchema = z.object({
   updatedFileCode: z
     .string()
-    .describe("The complete, valid updated file code with only the highlighted selection modified."),
+    .min(1)
+    .describe(
+      "The complete, properly formatted multi-line updated file code with real newlines and standard indentation."
+    ),
   summary: z
     .string()
+    .optional()
+    .default("Inline edit applied.")
     .describe("A brief 1-sentence summary of what was changed."),
 });
+
+function extractInlineEditPayload(rawText = "") {
+  try {
+    const { parsed } = parseJsonWithFallback(rawText);
+    const candidate = parsed ? InlineEditSchema.safeParse(parsed) : null;
+    if (candidate?.success) {
+      return candidate.data;
+    }
+    if (parsed && typeof parsed.updatedFileCode === "string") {
+      return {
+        updatedFileCode: parsed.updatedFileCode,
+        summary:
+          typeof parsed.summary === "string" && parsed.summary.trim()
+            ? parsed.summary
+            : "Inline edit applied.",
+      };
+    }
+  } catch {
+    // Fall through to tolerant extraction below
+  }
+
+  const repaired = repairTruncatedJson(rawText);
+  if (repaired && typeof repaired.updatedFileCode === "string") {
+    return {
+      updatedFileCode: repaired.updatedFileCode,
+      summary:
+        typeof repaired.summary === "string" && repaired.summary.trim()
+          ? repaired.summary
+          : "Inline edit applied.",
+    };
+  }
+
+  // Tolerant extraction when JSON escaping inside `updatedFileCode` breaks strict/repaired JSON
+  const keyIdx = rawText.search(/"updatedFileCode"\s*:\s*"/);
+  if (keyIdx !== -1) {
+    const afterColon = rawText.slice(keyIdx).replace(/^"updatedFileCode"\s*:\s*"/, "");
+    const summaryKeyMatch = afterColon.match(/"\s*,\s*"summary"\s*:\s*"((?:\\.|[^"\\])*)"/);
+    const rawCodeSlice = summaryKeyMatch
+      ? afterColon.slice(0, summaryKeyMatch.index)
+      : afterColon.replace(/"\s*\}\s*$/, "");
+
+    const unescapedCode = rawCodeSlice
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "\r")
+      .replace(/\\t/g, "\t")
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+
+    if (unescapedCode.trim().length >= 10) {
+      return {
+        updatedFileCode: unescapedCode,
+        summary: summaryKeyMatch
+          ? summaryKeyMatch[1].replace(/\\n/g, "\n").replace(/\\"/g, '"')
+          : "Inline edit applied.",
+      };
+    }
+  }
+
+  return null;
+}
 
 export async function generateInlineEdit({
   filePath,
@@ -985,15 +1167,22 @@ export async function generateInlineEdit({
   selectedCode,
   instruction,
 }) {
-  const inlineLlm = llm.withStructuredOutput(InlineEditSchema, {
-    method: "functionCalling",
-  });
+  const cleanPath = filePath || "/client/App.js";
+  const isClient = cleanPath.startsWith("/client/");
+  const normalizedPath = isClient ? cleanPath.replace(/^\/client/, "") : cleanPath;
 
-  return inlineLlm.invoke([
-    new SystemMessage(`You are an expert Full-Stack MERN & React inline code editor.
+  const baseSystem = `You are an expert Full-Stack MERN & React inline code editor.
 Modify ONLY the highlighted snippet inside the provided file according to the user's instruction.
-Keep all surrounding imports, exports, state, and unrelated code completely intact.`),
-    new HumanMessage(`File: ${filePath}
+Keep all surrounding imports, exports, state, and unrelated code completely intact.
+Always output the COMPLETE updated file with real newlines (\\n) and clean 2-space indentation—never minify onto one line or truncate.
+
+Return ONLY a valid JSON object with this exact shape:
+{
+  "updatedFileCode": "complete updated file source code with \\n for newlines and \\" for quotes",
+  "summary": "brief 1-sentence summary of what changed"
+}`;
+
+  const baseUser = `File: ${cleanPath}
 
 Highlighted Selection to Modify:
 \`\`\`
@@ -1006,9 +1195,77 @@ ${instruction}
 Full File Context:
 \`\`\`
 ${fullCode}
-\`\`\``),
-  ]);
+\`\`\``;
+
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const response = await llm.invoke([
+      new SystemMessage(
+        attempt === 1
+          ? baseSystem
+          : `${baseSystem}\nIMPORTANT: Your previous response was truncated or had invalid JSON escaping. Ensure all quotes inside strings are escaped as \\" and newlines as \\n, and include the entire file.`
+      ),
+      new HumanMessage(baseUser),
+    ]);
+
+    const rawText = extractTextContent(response);
+    const payload = extractInlineEditPayload(rawText);
+
+    if (
+      !payload ||
+      typeof payload.updatedFileCode !== "string" ||
+      payload.updatedFileCode.trim().length < 10
+    ) {
+      lastError = new Error("Inline edit returned empty or unparseable output.");
+      continue;
+    }
+
+    let updatedCode = normalizeContent(payload.updatedFileCode);
+
+    // If the model returned only a modified snippet that fits inside fullCode, splice it cleanly
+    const origNorm = typeof fullCode === "string" ? normalizeContent(fullCode) : "";
+    const selNorm = typeof selectedCode === "string" ? normalizeContent(selectedCode).trim() : "";
+    const looksLikeFullFile =
+      /\b(import|export|function|const|class|module\.exports|app\.|router\.)\b/.test(
+        updatedCode
+      ) && updatedCode.length >= origNorm.length * 0.5;
+
+    if (
+      !looksLikeFullFile &&
+      origNorm &&
+      selNorm &&
+      selNorm.length >= 10 &&
+      origNorm.includes(selNorm)
+    ) {
+      updatedCode = origNorm.replace(selNorm, updatedCode.trim());
+    }
+
+    if (
+      origNorm.length > 250 &&
+      updatedCode.length < origNorm.length * 0.45
+    ) {
+      lastError = new Error(
+        `Inline edit output appears truncated compared to the original file (${updatedCode.length} vs ${origNorm.length} chars).`
+      );
+      continue;
+    }
+
+    const validated = await validateAndFixCode(updatedCode, normalizedPath, {
+      layer: isClient ? "frontend" : "backend",
+      allPlannedFiles: [],
+    });
+
+    return {
+      updatedFileCode: validated.code || updatedCode,
+      summary: payload.summary || "Inline edit applied.",
+    };
+  }
+
+  throw lastError || new Error("Inline edit failed after retry.");
 }
+
+
 
 // --- 5. Human-in-the-Loop Discovery & Approved Build Exports ---
 
@@ -1066,21 +1323,16 @@ ${(conversationHistory || []).map((m) => `${m.role}: ${m.content}`).join("\n")}`
 
   throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
 
-  const cleaned = sanitizeJsonLikeText(extractTextContent({ content: streamedText }));
-  let parsed;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    parsed = repairTruncatedJson(cleaned) || {};
-  }
+  const { parsed } = parseJsonWithFallback(streamedText);
 
   const validated = DiscoveryResponseSchema.safeParse({
     assistantReply:
       parsed.assistantReply ||
       "Let's refine your app scope. Would you like authentication, an admin dashboard, or export features?",
-    quickReplies: Array.isArray(parsed.quickReplies) && parsed.quickReplies.length > 0
-      ? parsed.quickReplies
-      : ["You decide", "Looks good — generate plan"],
+    quickReplies:
+      Array.isArray(parsed.quickReplies) && parsed.quickReplies.length > 0
+        ? parsed.quickReplies
+        : ["You decide", "Looks good — generate plan"],
     readyToPlan: Boolean(parsed.readyToPlan),
     brief: {
       projectName: parsed.brief?.projectName || currentBrief?.projectName || "VibeSite App",
@@ -1119,8 +1371,30 @@ export async function planMernArchitecture(briefPrompt, callbacks = null) {
   return state.plan;
 }
 
-export async function buildMernFromPlan(plan, briefPrompt, callbacks) {
+
+export async function buildMernFromPlan(
+  plan,
+  briefPrompt,
+  callbacks,
+  existingFiles = {}
+) {
   try {
+    const seededFiles = {};
+    for (const [rawPath, entry] of Object.entries(existingFiles || {})) {
+      const cleanPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+      const code = typeof entry === "string" ? entry : entry?.content || "";
+      const hash = typeof entry === "object" ? entry?.hash : "";
+      if (
+        code &&
+        hash !== "pending" &&
+        hash !== "failed" &&
+        !code.startsWith("// Planned:") &&
+        !code.startsWith("// Generation stopped")
+      ) {
+        seededFiles[cleanPath] = code;
+      }
+    }
+
     const buildGraph = new StateGraph(MernGraphState)
       .addNode("backendBuilder", backendBuilderNode)
       .addNode("frontendBuilder", frontendBuilderNode)
@@ -1140,12 +1414,50 @@ export async function buildMernFromPlan(plan, briefPrompt, callbacks) {
     const result = await buildGraph.invoke({
       prompt: briefPrompt,
       plan,
+      files: seededFiles,
       callbacks,
     });
 
-    const files = { ...result.files };
+    const files = { ...seededFiles, ...(result.files || {}) };
+
     if (!files["/client/App.js"] && !files["/client/App.tsx"]) {
-      throw new Error("LangGraph AI did not generate /client/App.js entry point");
+      const appPlanFile =
+        (plan?.files || []).find(
+          (f) => f.path === "/client/App.js" || f.path === "/client/App.tsx"
+        ) || {
+          path: "/client/App.js",
+          layer: "frontend",
+          description: "Main React application entry point",
+        };
+
+      try {
+        if (callbacks?.onFileStart) {
+          await callbacks.onFileStart(appPlanFile.path);
+        }
+        const generatedApp = await generateSingleFile(
+          appPlanFile,
+          plan || { files: [appPlanFile] },
+          briefPrompt,
+          files,
+          callbacks
+        );
+        files[generatedApp.path] = generatedApp.code;
+        if (callbacks?.onFileComplete) {
+          await callbacks.onFileComplete(generatedApp.path, generatedApp.code);
+        }
+      } catch {
+        files["/client/App.js"] = `import React from "react";
+
+export default function App() {
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 p-8">
+      <h1 className="text-2xl font-bold">${plan?.projectName || "VibeSite App"}</h1>
+      <p className="text-zinc-400 mt-2">${plan?.projectDescription || briefPrompt}</p>
+    </div>
+  );
+}
+`;
+      }
     }
 
     return {

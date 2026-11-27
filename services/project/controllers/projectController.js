@@ -1,5 +1,6 @@
 import { Project } from "../models/Project.js";
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import axios from "axios";
 import { publishToQueue } from "../config/rabbitmq.js";
 import JSZip from "jszip";
@@ -25,9 +26,26 @@ import {
 } from "../services/streamBus.js";
 
 const EXECUTOR_URL = process.env.EXECUTOR_SERVICE_URL || "http://localhost:4004";
+const JWT_SECRET = process.env.JWT_SECRET || process.env.SESSION_SECRET || "dev-secret";
 
 function hashContent(content) {
   return crypto.createHash("md5").update(content).digest("hex").slice(0, 12);
+}
+
+function extractStreamToken(req) {
+  const authHeader = req.headers?.authorization || "";
+  if (authHeader.startsWith("Bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  if (typeof req.query?.token === "string" && req.query.token.trim()) {
+    return req.query.token.trim();
+  }
+  if (req.cookies?.token) {
+    return req.cookies.token;
+  }
+  const cookieHeader = req.headers?.cookie || "";
+  const match = cookieHeader.match(/(?:^|;\s*)(?:token|accessToken|auth_token)=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
 }
 
 function createRunCallbacks(projectId, chunkThrottleMs = 100) {
@@ -35,19 +53,40 @@ function createRunCallbacks(projectId, chunkThrottleMs = 100) {
   let lastMessageEmit = 0;
   let activeMessageId = null;
 
+  const abortController = new AbortController();
+  registerRunAbortController(projectId, abortController);
+
+  const syncAbortState = () => {
+    if (isProjectRunAborted(projectId) && !abortController.signal.aborted) {
+      abortController.abort(new Error("Generation cancelled"));
+    }
+  };
+
   return {
-    signal: {
-      get aborted() {
-        return isProjectRunAborted(projectId);
-      },
+    signal: abortController.signal,
+    abortController,
+    isCancelled: () => {
+      syncAbortState();
+      return isProjectRunAborted(projectId) || abortController.signal.aborted;
     },
-    isCancelled: () => isProjectRunAborted(projectId),
-    onAbortController: (controller) => {
-      registerRunAbortController(projectId, controller);
+    onAbortController: (externalController) => {
+      if (externalController) {
+        registerRunAbortController(projectId, externalController);
+        if (
+          typeof externalController.abort === "function" &&
+          abortController.signal.aborted
+        ) {
+          try {
+            externalController.abort();
+          } catch {}
+        }
+      }
     },
     onMessageStart: async (messageId = null) => {
+      syncAbortState();
       if (isProjectRunAborted(projectId)) return;
-      activeMessageId = messageId || `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      activeMessageId =
+        messageId || `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       lastMessageEmit = 0;
       publishProjectEvent(projectId, "message:start", {
         id: activeMessageId,
@@ -55,6 +94,7 @@ function createRunCallbacks(projectId, chunkThrottleMs = 100) {
       });
     },
     onMessageChunk: async (accumulatedText) => {
+      syncAbortState();
       if (isProjectRunAborted(projectId)) return;
       if (!activeMessageId) {
         activeMessageId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -84,6 +124,7 @@ function createRunCallbacks(projectId, chunkThrottleMs = 100) {
       });
     },
     onFileChunk: async (filePath, partialCode) => {
+      syncAbortState();
       if (isProjectRunAborted(projectId)) return;
       const cleanPath = filePath?.startsWith("/") ? filePath : `/${filePath || ""}`;
       if (!cleanPath || cleanPath === "/") return;
@@ -108,8 +149,33 @@ function createRunCallbacks(projectId, chunkThrottleMs = 100) {
 
 // GET /api/projects/:id/stream
 // Server-Sent Events stream for real-time plan, message, file, and status events
-export function streamProjectEvents(req, res) {
+export async function streamProjectEvents(req, res) {
   const { id } = req.params;
+
+  let userId = req.user?.userId || req.user?.id || null;
+  if (!userId) {
+    const token = extractStreamToken(req);
+    if (!token) {
+      return res.status(401).json({ error: "Access denied. No session token provided." });
+    }
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET);
+      userId = decoded.userId || decoded.id || decoded.sub;
+    } catch {
+      return res.status(401).json({ error: "Invalid or expired session token." });
+    }
+  }
+
+  if (!userId) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  if (mongoose.Types.ObjectId.isValid(id)) {
+    const project = await Project.findOne({ _id: id, owner: userId }).select("_id").lean();
+    if (!project) {
+      return res.status(404).json({ error: "Project not found" });
+    }
+  }
 
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
