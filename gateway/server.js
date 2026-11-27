@@ -168,12 +168,52 @@ app.use(
   })
 );
 
-// 2. Project Service & Multi-Tenant Runtime Fallback
+// // 2. Project Service & Multi-Tenant Runtime Fallback
+// app.use(
+//   "/api/projects",
+//   createProxyMiddleware({
+//     target: process.env.PROJECT_SERVICE_URL,
+//     changeOrigin: true,
+//   })
+// );
+
+// 2. Project Service & SSE Stream Proxy
+const PROJECT_SERVICE_URL =
+  process.env.PROJECT_SERVICE_URL || "http://localhost:4002";
+
 app.use(
   "/api/projects",
+  (req, _res, next) => {
+    console.log(
+      `[Gateway] Proxying ${req.method} ${req.originalUrl} -> ${PROJECT_SERVICE_URL}`
+    );
+    next();
+  },
   createProxyMiddleware({
-    target: process.env.PROJECT_SERVICE_URL,
+    target: PROJECT_SERVICE_URL,
     changeOrigin: true,
+    proxyTimeout: 0,
+    timeout: 0,
+    onProxyRes: (proxyRes, req) => {
+      if (req.originalUrl.endsWith("/stream")) {
+        proxyRes.headers["cache-control"] = "no-cache, no-transform";
+        proxyRes.headers["x-accel-buffering"] = "no";
+        proxyRes.headers["connection"] = "keep-alive";
+      }
+    },
+    onError: (err, req, res) => {
+      console.error(
+        `[Gateway Proxy Error] Failed to reach Project Service at ${PROJECT_SERVICE_URL} for ${req.originalUrl}:`,
+        err.message
+      );
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: "Project Service unavailable",
+          target: PROJECT_SERVICE_URL,
+          detail: err.message,
+        });
+      }
+    },
   })
 );
 

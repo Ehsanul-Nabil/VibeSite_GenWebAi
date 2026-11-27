@@ -11,11 +11,17 @@ import {
   planMernArchitecture,
   buildMernFromPlan,
   reviseProject,
+  isGenerationCancelled,
 } from "../services/ai.js";
 import { runAutonomousVerifyAndRepair } from "../services/autonomousAgent.js";
 import {
   publishProjectEvent,
   subscribeProjectEvents,
+  startProjectRun,
+  registerRunAbortController,
+  isProjectRunAborted,
+  cancelProjectRun,
+  clearProjectRun,
 } from "../services/streamBus.js";
 
 const EXECUTOR_URL = process.env.EXECUTOR_SERVICE_URL || "http://localhost:4004";
@@ -24,11 +30,61 @@ function hashContent(content) {
   return crypto.createHash("md5").update(content).digest("hex").slice(0, 12);
 }
 
-function createStreamCallbacks(projectId, chunkThrottleMs = 120) {
+function createRunCallbacks(projectId, chunkThrottleMs = 100) {
   const lastChunkAtByFile = new Map();
+  let lastMessageEmit = 0;
+  let activeMessageId = null;
 
   return {
+    signal: {
+      get aborted() {
+        return isProjectRunAborted(projectId);
+      },
+    },
+    isCancelled: () => isProjectRunAborted(projectId),
+    onAbortController: (controller) => {
+      registerRunAbortController(projectId, controller);
+    },
+    onMessageStart: async (messageId = null) => {
+      if (isProjectRunAborted(projectId)) return;
+      activeMessageId = messageId || `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      lastMessageEmit = 0;
+      publishProjectEvent(projectId, "message:start", {
+        id: activeMessageId,
+        role: "assistant",
+      });
+    },
+    onMessageChunk: async (accumulatedText) => {
+      if (isProjectRunAborted(projectId)) return;
+      if (!activeMessageId) {
+        activeMessageId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        publishProjectEvent(projectId, "message:start", {
+          id: activeMessageId,
+          role: "assistant",
+        });
+      }
+      const now = Date.now();
+      if (now - lastMessageEmit < chunkThrottleMs) return;
+      lastMessageEmit = now;
+      publishProjectEvent(projectId, "message:chunk", {
+        id: activeMessageId,
+        role: "assistant",
+        content: accumulatedText,
+      });
+    },
+    onMessageComplete: async (finalText, extra = {}) => {
+      const idToFinish = activeMessageId || `stream-${Date.now()}`;
+      activeMessageId = null;
+      lastMessageEmit = 0;
+      publishProjectEvent(projectId, "message:complete", {
+        id: idToFinish,
+        role: "assistant",
+        content: finalText,
+        ...extra,
+      });
+    },
     onFileChunk: async (filePath, partialCode) => {
+      if (isProjectRunAborted(projectId)) return;
       const cleanPath = filePath?.startsWith("/") ? filePath : `/${filePath || ""}`;
       if (!cleanPath || cleanPath === "/") return;
 
@@ -51,7 +107,7 @@ function createStreamCallbacks(projectId, chunkThrottleMs = 120) {
 }
 
 // GET /api/projects/:id/stream
-// Server-Sent Events stream for real-time plan, file start, file chunk, and file complete events
+// Server-Sent Events stream for real-time plan, message, file, and status events
 export function streamProjectEvents(req, res) {
   const { id } = req.params;
 
@@ -94,6 +150,63 @@ export function streamProjectEvents(req, res) {
   });
 }
 
+// POST /api/projects/:id/stop
+// Cancel ongoing AI generation, revision, or verification stream
+export async function stopProjectGeneration(req, res) {
+  try {
+    const project = await Project.findOne({
+      _id: req.params.id,
+      owner: req.user.userId,
+    });
+
+    if (!project) {
+      return res.status(404).json({ error: "Project not found" });
+    }
+
+    const projectIdStr = project._id.toString();
+    cancelProjectRun(projectIdStr);
+
+    const stopNote = "⏹️ Generation stopped by user.";
+    const updatedFiles = { ...(project.files || {}) };
+    for (const [fPath, entry] of Object.entries(updatedFiles)) {
+      const hash = typeof entry === "object" ? entry?.hash : "";
+      if (hash === "pending") {
+        updatedFiles[fPath] = {
+          content: `// Generation stopped by user\n`,
+          hash: "stopped",
+        };
+      }
+    }
+
+    project.files = updatedFiles;
+    project.markModified("files");
+    project.status = "completed";
+    project.currentFile = null;
+    project.error = null;
+    project.messages.push({
+      role: "assistant",
+      content: stopNote,
+      timestamp: new Date(),
+    });
+    await project.save();
+
+    publishProjectEvent(projectIdStr, "message:complete", {
+      role: "assistant",
+      content: stopNote,
+      stopped: true,
+    });
+    publishProjectEvent(projectIdStr, "generation:cancelled", {
+      status: "completed",
+      currentFile: null,
+    });
+
+    return res.json({ status: "completed", stopped: true, projectId: project._id });
+  } catch (err) {
+    console.error("[Stop Generation Error]:", err);
+    return res.status(500).json({ error: err.message || "Failed to stop generation" });
+  }
+}
+
 async function resumeIncompleteProject({
   prompt,
   planFiles = [],
@@ -103,6 +216,9 @@ async function resumeIncompleteProject({
   onFileStart,
   onFileChunk,
   onFileComplete,
+  signal,
+  isCancelled,
+  onAbortController,
 }) {
   const remainingFiles = planFiles.filter((fileItem) => {
     const cleanPath = fileItem.path?.startsWith("/")
@@ -118,6 +234,7 @@ async function resumeIncompleteProject({
     const isPlaceholder =
       entry?.hash === "pending" ||
       entry?.hash === "failed" ||
+      entry?.hash === "stopped" ||
       (typeof entry?.content === "string" &&
         (entry.content.startsWith("// Planned:") ||
           entry.content.startsWith("// Generation stopped")));
@@ -148,6 +265,9 @@ async function resumeIncompleteProject({
         await onFileComplete(filePath, code);
       }
     },
+    signal,
+    isCancelled,
+    onAbortController,
   });
 
   return {
@@ -157,7 +277,6 @@ async function resumeIncompleteProject({
 }
 
 // POST /api/projects
-// Create a new project from an AI prompt (OR clone pre-built files from Marketplace)
 export async function createProject(req, res) {
   const { prompt, name, description, files } = req.body;
   if (!prompt || typeof prompt !== "string") {
@@ -170,7 +289,6 @@ export async function createProject(req, res) {
     return;
   }
 
-  // If cloning a completed template/MERN app from Marketplace, save immediately without re-running AI
   if (files && typeof files === "object" && Object.keys(files).length > 0) {
     const formattedFiles = {};
     for (const [filePath, content] of Object.entries(files)) {
@@ -217,7 +335,6 @@ export async function createProject(req, res) {
     });
   }
 
-  // Standard AI generation flow
   const project = await Project.create({
     name: "Planning project...",
     description: prompt,
@@ -257,18 +374,35 @@ export async function createProject(req, res) {
 
 // Background worker to progressively generate Full-Stack MERN files in real time
 async function runBackgroundGeneration(projectId, prompt) {
-  const { onFileChunk, clearChunkTimer } = createStreamCallbacks(projectId);
+  startProjectRun(projectId);
+  const callbacks = createRunCallbacks(projectId);
+  const { onFileChunk, clearChunkTimer, onMessageStart, onMessageChunk, onMessageComplete } =
+    callbacks;
 
   try {
     console.log(`[Background AI] Starting LangGraph generation for project ${projectId}`);
+    await onMessageStart();
+
     const result = await generateProject(prompt, {
+      ...callbacks,
+      onPlanChunk: async (accumulated) => {
+        const nameMatch = accumulated.match(/"projectName"\s*:\s*"((?:\\.|[^"\\])*)"/);
+        const descMatch = accumulated.match(/"projectDescription"\s*:\s*"((?:\\.|[^"\\])*)"/);
+        const preview = [
+          nameMatch ? `**${nameMatch[1]}**` : "Designing project architecture...",
+          descMatch ? `\n${descMatch[1].replace(/\\n/g, "\n")}` : "",
+        ].join("");
+        await onMessageChunk(preview);
+      },
       onPlan: async (plan) => {
+        if (isProjectRunAborted(projectId)) return;
         console.log(
           `[Background AI] Plan created for project ${projectId}. Planned ${plan.files.length} files.`
         );
         const fileList = plan.files
           .map((f) => `- \`${f.path}\`: ${f.description}`)
           .join("\n");
+        const planSummary = `Planned ${plan.isFullStack ? "Full-Stack MERN" : "React"} architecture:\n${fileList}`;
 
         const initialFiles = {};
         for (const f of plan.files) {
@@ -290,12 +424,13 @@ async function runBackgroundGeneration(projectId, prompt) {
           $push: {
             messages: {
               role: "assistant",
-              content: `Planned ${plan.isFullStack ? "Full-Stack MERN" : "React"} architecture:\n${fileList}`,
+              content: planSummary,
               timestamp: new Date(),
             },
           },
         });
 
+        await onMessageComplete(planSummary);
         publishProjectEvent(projectId, "plan", {
           plan,
           name: plan.projectName || "Generated Project",
@@ -304,6 +439,7 @@ async function runBackgroundGeneration(projectId, prompt) {
       },
 
       onFileStart: async (path) => {
+        if (isProjectRunAborted(projectId)) return;
         console.log(`[Background AI] Starting file ${path} for project ${projectId}`);
         await Project.findByIdAndUpdate(projectId, {
           currentFile: path,
@@ -315,6 +451,7 @@ async function runBackgroundGeneration(projectId, prompt) {
 
       onFileComplete: async (path, code) => {
         clearChunkTimer(path);
+        if (isProjectRunAborted(projectId)) return;
         console.log(`[Background AI] Finished file ${path} for project ${projectId}`);
         const proj = await Project.findById(projectId);
         if (proj) {
@@ -341,6 +478,8 @@ async function runBackgroundGeneration(projectId, prompt) {
       },
     });
 
+    if (isProjectRunAborted(projectId)) return;
+
     const project = await Project.findById(projectId);
     if (project) {
       project.status = "completed";
@@ -355,15 +494,18 @@ async function runBackgroundGeneration(projectId, prompt) {
         p.startsWith("/server/")
       );
 
+      const doneMsg = hasServer
+        ? "Full-Stack MERN generation complete! Inspect /server (Express + MongoDB) and /client (React) files in your workspace."
+        : "Website generation complete! You can view and edit the files.";
+
       project.messages.push({
         role: "assistant",
-        content: hasServer
-          ? "Full-Stack MERN generation complete! Inspect /server (Express + MongoDB) and /client (React) files in your workspace."
-          : "Website generation complete! You can view and edit the files.",
+        content: doneMsg,
         timestamp: new Date(),
       });
 
       await project.save();
+      await onMessageComplete(doneMsg);
       publishProjectEvent(projectId, "generation:complete", {
         status: "completed",
         version: project.version,
@@ -380,6 +522,11 @@ async function runBackgroundGeneration(projectId, prompt) {
       });
     }
   } catch (err) {
+    if (isGenerationCancelled(err) || isProjectRunAborted(projectId)) {
+      console.log(`[Background AI] Generation cancelled for project ${projectId}`);
+      return;
+    }
+
     console.error(`[Background AI] Fatal generation error for project ${projectId}:`, err);
     const failedProj = await Project.findById(projectId);
     if (failedProj) {
@@ -409,11 +556,11 @@ async function runBackgroundGeneration(projectId, prompt) {
       status: "failed",
       error: err.message,
     });
+  } finally {
+    clearProjectRun(projectId);
   }
 }
 
-// GET /api/projects
-// List all projects owned by the user (summary only, no file contents).
 export async function listProjects(req, res) {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
@@ -428,8 +575,6 @@ export async function listProjects(req, res) {
   res.json(projects);
 }
 
-// GET /api/projects/:id
-// Get full project details.
 export async function getProject(req, res) {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
@@ -472,8 +617,6 @@ export async function getProject(req, res) {
   });
 }
 
-// DELETE /api/projects/:id
-// Delete a project.
 export async function deleteProject(req, res) {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
@@ -492,8 +635,6 @@ export async function deleteProject(req, res) {
   res.json({ success: true });
 }
 
-// PUT /api/projects/:id/files
-// Update project files (manual edits).
 export async function updateProjectFiles(req, res) {
   const { files } = req.body;
   if (!files || typeof files !== "object") {
@@ -541,8 +682,6 @@ export async function updateProjectFiles(req, res) {
   });
 }
 
-// POST /api/projects/:id/publish
-// Mark a project as publicly published.
 export async function publishProject(req, res) {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
@@ -563,8 +702,6 @@ export async function publishProject(req, res) {
   res.json({ success: true, published: project.published });
 }
 
-// GET /api/projects/public/:id
-// Get a publicly published project details (without auth).
 export async function getPublicProject(req, res) {
   const project = await Project.findById(req.params.id);
 
@@ -593,8 +730,6 @@ export async function getPublicProject(req, res) {
   });
 }
 
-// POST /api/projects/inline-edit
-// Inline AI code edit for a highlighted snippet.
 export const inlineEditCode = async (req, res) => {
   try {
     const { filePath, fullCode, selectedCode, instruction } = req.body;
@@ -623,8 +758,6 @@ export const inlineEditCode = async (req, res) => {
   }
 };
 
-// POST /api/projects/discover
-// Start a new project in Human-in-the-Loop Discovery mode (free — no credits deducted yet)
 export async function startDiscoveryProject(req, res) {
   try {
     const { prompt } = req.body;
@@ -666,8 +799,6 @@ export async function startDiscoveryProject(req, res) {
   }
 }
 
-// POST /api/projects/:id/refine
-// Handle user answers / quick-reply chips; transitions to "awaiting_approval" once ready
 export async function refineProjectBrief(req, res) {
   try {
     const { answer, forcePlan = false } = req.body;
@@ -680,28 +811,40 @@ export async function refineProjectBrief(req, res) {
       return res.status(404).json({ error: "Project not found" });
     }
 
+    const projectIdStr = project._id.toString();
+    startProjectRun(projectIdStr);
+    const callbacks = createRunCallbacks(projectIdStr);
+
     if (answer) {
       project.messages.push({ role: "user", content: answer });
     }
 
-    const discovery = await runDiscoveryTurn({
-      prompt: answer || "Looks good — generate plan",
-      conversationHistory: project.messages,
-      currentBrief: project.brief,
-    });
+    await callbacks.onMessageStart();
+    const discovery = await runDiscoveryTurn(
+      {
+        prompt: answer || "Looks good — generate plan",
+        conversationHistory: project.messages,
+        currentBrief: project.brief,
+      },
+      {
+        ...callbacks,
+        onTextChunk: async (liveReply) => {
+          await callbacks.onMessageChunk(liveReply);
+        },
+      }
+    );
 
     project.brief = discovery.brief;
     project.name = discovery.brief.projectName || project.name;
     project.description = discovery.brief.summary || project.description;
 
-    // If ready to plan (or user clicked "Use the brief so far / Generate Plan")
     if (discovery.readyToPlan || forcePlan) {
       const fullPrompt = `${discovery.brief.projectName}: ${discovery.brief.summary}
 Target Users: ${(discovery.brief.targetUsers || []).join(", ")}
 Required Features: ${(discovery.brief.selectedFeatures || []).join(", ")}
 Add-ons: ${(discovery.brief.optionalAddOns || []).join(", ")}`;
 
-      const plan = await planMernArchitecture(fullPrompt);
+      const plan = await planMernArchitecture(fullPrompt, callbacks);
       const creditCost = plan.isFullStack ? 50 : 25;
 
       project.filesPlanned = plan.files;
@@ -711,17 +854,20 @@ Add-ons: ${(discovery.brief.optionalAddOns || []).join(", ")}`;
       project.estimatedCredits = creditCost;
       project.status = "awaiting_approval";
 
+      const readyMsg = `Your ${plan.isFullStack ? "Full-Stack MERN" : "React"} blueprint is ready (${plan.files.length} files, ${creditCost} credits). Review the checklist on the right and click **Develop** when you're ready!`;
       project.messages.push({
         role: "assistant",
-        content: `Your ${plan.isFullStack ? "Full-Stack MERN" : "React"} blueprint is ready (${plan.files.length} files, ${creditCost} credits). Review the checklist on the right and click **Develop** when you're ready!`,
+        content: readyMsg,
         quickReplies: ["Develop now"],
       });
 
       await project.save();
+      await callbacks.onMessageComplete(readyMsg, {
+        quickReplies: ["Develop now"],
+      });
       return res.json(project);
     }
 
-    // Otherwise stay in "clarifying" and return next question + quick-reply chips
     project.status = "clarifying";
     project.messages.push({
       role: "assistant",
@@ -730,15 +876,21 @@ Add-ons: ${(discovery.brief.optionalAddOns || []).join(", ")}`;
     });
 
     await project.save();
+    await callbacks.onMessageComplete(discovery.assistantReply, {
+      quickReplies: discovery.quickReplies,
+    });
     return res.json(project);
   } catch (err) {
+    if (isGenerationCancelled(err)) {
+      return res.status(200).json({ status: "completed", stopped: true });
+    }
     console.error("[Refine Brief Error]:", err);
     return res.status(500).json({ error: err.message || "Failed to refine project brief" });
+  } finally {
+    if (req.params?.id) clearProjectRun(req.params.id);
   }
 }
 
-// POST /api/projects/:id/approve-build
-// User approved the checklist & credit cost -> Build MERN files + Autonomous Sandbox Verify & Repair
 export async function approveAndBuildProject(req, res) {
   try {
     const project = await Project.findOne({
@@ -751,18 +903,25 @@ export async function approveAndBuildProject(req, res) {
     }
 
     const projectIdStr = project._id.toString();
-    const { onFileChunk, clearChunkTimer } = createStreamCallbacks(projectIdStr);
+    startProjectRun(projectIdStr);
+    const callbacks = createRunCallbacks(projectIdStr);
+    const { onFileChunk, clearChunkTimer, onMessageStart, onMessageChunk, onMessageComplete } =
+      callbacks;
 
+    const startMsg =
+      "Approved! Building your Full-Stack Express + MongoDB backend and React frontend...";
     project.status = "generating";
     project.messages.push({
       role: "assistant",
-      content: "Approved! Building your Full-Stack Express + MongoDB backend and React frontend...",
+      content: startMsg,
     });
     await project.save();
     publishProjectEvent(projectIdStr, "status", {
       status: "generating",
       currentFile: null,
     });
+    await onMessageStart();
+    await onMessageComplete(startMsg);
 
     const approvedPlan = {
       projectName: project.name,
@@ -778,18 +937,19 @@ export async function approveAndBuildProject(req, res) {
       project.brief?.selectedFeatures || []
     ).join(", ")}`;
 
-    // Run code generation + autonomous verification in background
     (async () => {
       try {
-        // 1. Generate Backend + Frontend + Static Repair
         const result = await buildMernFromPlan(approvedPlan, fullPrompt, {
+          ...callbacks,
           onFileStart: async (path) => {
+            if (isProjectRunAborted(projectIdStr)) return;
             await Project.findByIdAndUpdate(project._id, { currentFile: path });
             publishProjectEvent(projectIdStr, "file:start", { path });
           },
           onFileChunk,
           onFileComplete: async (path, code) => {
             clearChunkTimer(path);
+            if (isProjectRunAborted(projectIdStr)) return;
             await Project.findByIdAndUpdate(project._id, {
               $set: {
                 [`files.${path}`]: { content: code, hash: hashContent(code) },
@@ -811,6 +971,8 @@ export async function approveAndBuildProject(req, res) {
           },
         });
 
+        if (isProjectRunAborted(projectIdStr)) return;
+
         const hasServer = Object.keys(result.files || {}).some((p) =>
           p.startsWith("/server/")
         );
@@ -821,15 +983,16 @@ export async function approveAndBuildProject(req, res) {
         let verificationSummary = "";
         let sandboxUrls = null;
 
-        // 2. Sync to Code Execution Sandbox & Run Autonomous Verify -> Test -> Debug Loop
         try {
+          const verifyStartText =
+            "Syncing workspace to sandbox, installing dependencies, and verifying live API & runtime...";
           await Project.findByIdAndUpdate(project._id, {
             status: "testing",
             currentFile: "Syncing sandbox & installing dependencies...",
             $push: {
               messages: {
                 role: "assistant",
-                content: "Syncing workspace to sandbox, installing dependencies, and verifying live API & runtime...",
+                content: verifyStartText,
                 timestamp: new Date(),
               },
             },
@@ -838,6 +1001,8 @@ export async function approveAndBuildProject(req, res) {
             status: "testing",
             currentFile: "Syncing sandbox & installing dependencies...",
           });
+          await onMessageStart();
+          await onMessageChunk(verifyStartText);
 
           const { data: syncData } = await axios.post(
             `${EXECUTOR_URL}/sandboxes/${project._id}/sync`,
@@ -875,8 +1040,8 @@ export async function approveAndBuildProject(req, res) {
             },
           });
 
-          // If the agent hit a destructive command requiring HITL approval, pause here
           if (verification.pendingApproval) {
+            const approvalMsg = `⚠️ Approval required before running sensitive action: ${verification.pendingApproval.reason}`;
             await Project.findByIdAndUpdate(project._id, {
               status: "awaiting_approval",
               currentFile: null,
@@ -884,11 +1049,14 @@ export async function approveAndBuildProject(req, res) {
               $push: {
                 messages: {
                   role: "assistant",
-                  content: `⚠️ Approval required before running sensitive action: ${verification.pendingApproval.reason}`,
+                  content: approvalMsg,
                   quickReplies: ["Approve command", "Reject command"],
                   timestamp: new Date(),
                 },
               },
+            });
+            await onMessageComplete(approvalMsg, {
+              quickReplies: ["Approve command", "Reject command"],
             });
             publishProjectEvent(projectIdStr, "status", {
               status: "awaiting_approval",
@@ -907,9 +1075,11 @@ export async function approveAndBuildProject(req, res) {
             "\n\n*(Sandbox container offline — live preview connected via built-in MERN runtime API.)*";
         }
 
-        // 3. Finalize Version Snapshot & Deduct Credits
+        if (isProjectRunAborted(projectIdStr)) return;
+
         const updated = await Project.findById(project._id);
         if (updated) {
+          const doneText = `Full-Stack MERN build complete! Test your live app in Preview or inspect /server and /client in Code.${verificationSummary}`;
           updated.status = "completed";
           updated.currentFile = null;
           updated.sandboxUrls = sandboxUrls;
@@ -921,11 +1091,12 @@ export async function approveAndBuildProject(req, res) {
           });
           updated.messages.push({
             role: "assistant",
-            content: `Full-Stack MERN build complete! Test your live app in Preview or inspect /server and /client in Code.${verificationSummary}`,
+            content: doneText,
             timestamp: new Date(),
           });
           await updated.save();
 
+          await onMessageComplete(doneText);
           publishProjectEvent(projectIdStr, "generation:complete", {
             status: "completed",
             version: updated.version,
@@ -941,6 +1112,10 @@ export async function approveAndBuildProject(req, res) {
           });
         }
       } catch (buildErr) {
+        if (isGenerationCancelled(buildErr) || isProjectRunAborted(projectIdStr)) {
+          console.log(`[Approved Build] Cancelled for project ${projectIdStr}`);
+          return;
+        }
         console.error("[Approved Build Error]:", buildErr);
         const failedBuild = await Project.findById(project._id);
         if (failedBuild) {
@@ -970,6 +1145,8 @@ export async function approveAndBuildProject(req, res) {
           status: "failed",
           error: buildErr.message,
         });
+      } finally {
+        clearProjectRun(projectIdStr);
       }
     })();
 
@@ -980,8 +1157,6 @@ export async function approveAndBuildProject(req, res) {
   }
 }
 
-// POST /api/projects/:id/revise
-// Resume incomplete/failed generation OR apply iterative AI edits + sync sandbox + verify
 export async function reviseProjectEndpoint(req, res) {
   try {
     const { prompt } = req.body;
@@ -997,7 +1172,10 @@ export async function reviseProjectEndpoint(req, res) {
     if (!project) return res.status(404).json({ error: "Project not found" });
 
     const projectIdStr = project._id.toString();
-    const { onFileChunk, clearChunkTimer } = createStreamCallbacks(projectIdStr);
+    startProjectRun(projectIdStr);
+    const callbacks = createRunCallbacks(projectIdStr);
+    const { onFileChunk, clearChunkTimer, onMessageStart, onMessageChunk, onMessageComplete } =
+      callbacks;
 
     const hasUnfinishedFiles =
       project.status === "failed" ||
@@ -1005,6 +1183,7 @@ export async function reviseProjectEndpoint(req, res) {
         (entry) =>
           entry?.hash === "pending" ||
           entry?.hash === "failed" ||
+          entry?.hash === "stopped" ||
           (typeof entry?.content === "string" &&
             (entry.content.startsWith("// Planned:") ||
               entry.content.startsWith("// Generation stopped")))
@@ -1014,7 +1193,6 @@ export async function reviseProjectEndpoint(req, res) {
     project.messages.push({ role: "user", content: prompt, timestamp: new Date() });
     await project.save();
 
-    // Path A: Resume incomplete/failed project generation in background
     if (
       hasUnfinishedFiles &&
       Array.isArray(project.filesPlanned) &&
@@ -1022,19 +1200,25 @@ export async function reviseProjectEndpoint(req, res) {
     ) {
       (async () => {
         try {
+          await onMessageStart();
+          await onMessageChunk("Resuming remaining planned files...");
+
           const result = await resumeIncompleteProject({
+            ...callbacks,
             prompt: `${project.description}\n\nAdditional user note: ${prompt}`,
             planFiles: project.filesPlanned,
             existingFiles: project.files || {},
             entities: project.entities || [],
             apiEndpoints: project.apiEndpoints || [],
             onFileStart: async (filePath) => {
+              if (isProjectRunAborted(projectIdStr)) return;
               await Project.findByIdAndUpdate(project._id, { currentFile: filePath });
               publishProjectEvent(projectIdStr, "file:start", { path: filePath });
             },
             onFileChunk,
             onFileComplete: async (filePath, code) => {
               clearChunkTimer(filePath);
+              if (isProjectRunAborted(projectIdStr)) return;
               const fresh = await Project.findById(project._id);
               if (fresh) {
                 fresh.files = {
@@ -1060,6 +1244,8 @@ export async function reviseProjectEndpoint(req, res) {
             },
           });
 
+          if (isProjectRunAborted(projectIdStr)) return;
+
           const finalized = await Project.findById(project._id);
           if (finalized) {
             const cleanedFiles = {};
@@ -1071,6 +1257,7 @@ export async function reviseProjectEndpoint(req, res) {
               }
             }
 
+            const doneResumeMsg = `Completed all ${result.generatedCount} remaining files! Your project is ready to preview.`;
             finalized.files = cleanedFiles;
             finalized.markModified("files");
             finalized.currentFile = null;
@@ -1084,17 +1271,17 @@ export async function reviseProjectEndpoint(req, res) {
             });
             finalized.messages.push({
               role: "assistant",
-              content: `Completed all ${result.generatedCount} remaining files! Your project is ready to preview.`,
+              content: doneResumeMsg,
               timestamp: new Date(),
             });
             await finalized.save();
 
+            await onMessageComplete(doneResumeMsg);
             publishProjectEvent(projectIdStr, "generation:complete", {
               status: "completed",
               version: finalized.version,
             });
 
-            // Sync completed files to Executor sandbox (Docker or Local fallback)
             await axios
               .post(
                 `${EXECUTOR_URL}/sandboxes/${project._id}/sync`,
@@ -1104,6 +1291,9 @@ export async function reviseProjectEndpoint(req, res) {
               .catch(() => {});
           }
         } catch (resumeErr) {
+          if (isGenerationCancelled(resumeErr) || isProjectRunAborted(projectIdStr)) {
+            return;
+          }
           console.error("[Resume Incomplete Error]:", resumeErr);
           await Project.findByIdAndUpdate(project._id, {
             status: "failed",
@@ -1121,13 +1311,14 @@ export async function reviseProjectEndpoint(req, res) {
             status: "failed",
             error: resumeErr.message,
           });
+        } finally {
+          clearProjectRun(projectIdStr);
         }
       })();
 
       return res.json({ status: "generating", projectId: project._id });
     }
 
-    // Path B: Normal iterative revision on a completed project
     const currentFiles = {};
     const manifest = [];
     for (const [p, entry] of Object.entries(project.files || {})) {
@@ -1138,12 +1329,21 @@ export async function reviseProjectEndpoint(req, res) {
 
     (async () => {
       try {
+        await onMessageStart();
         const rev = await reviseProject(
           prompt,
           manifest,
           currentFiles,
-          project.messages
+          project.messages,
+          {
+            ...callbacks,
+            onTextChunk: async (previewText) => {
+              await onMessageChunk(previewText);
+            },
+          }
         );
+
+        if (isProjectRunAborted(projectIdStr)) return;
 
         const updatedFiles = { ...currentFiles };
         for (const op of rev.operations || []) {
@@ -1202,11 +1402,14 @@ export async function reviseProjectEndpoint(req, res) {
           });
           verifyNote = `\n\n**Verified:** ${check.summary}`;
         } catch {
-          // Sandbox offline — Sandpack runtime picks up updated files automatically
+          // Sandbox offline — live runtime picks up updated files automatically
         }
+
+        if (isProjectRunAborted(projectIdStr)) return;
 
         const refreshed = await Project.findById(project._id);
         if (refreshed) {
+          const finalRevMsg = `${rev.description || "Applied your requested updates."}${verifyNote}`;
           refreshed.status = "completed";
           refreshed.currentFile = null;
           refreshed.version = (refreshed.version || 1) + 1;
@@ -1217,27 +1420,35 @@ export async function reviseProjectEndpoint(req, res) {
           });
           refreshed.messages.push({
             role: "assistant",
-            content: `${rev.description || "Applied your requested updates."}${verifyNote}`,
+            content: finalRevMsg,
           });
           await refreshed.save();
 
+          await onMessageComplete(finalRevMsg);
           publishProjectEvent(projectIdStr, "generation:complete", {
             status: "completed",
             version: refreshed.version,
           });
         }
       } catch (err) {
+        if (isGenerationCancelled(err) || isProjectRunAborted(projectIdStr)) {
+          return;
+        }
         console.error("[Revise Error]:", err);
+        const errMsg = `Revision error: ${err.message}`;
         await Project.findByIdAndUpdate(project._id, {
           status: "completed",
           currentFile: null,
           $push: {
             messages: {
               role: "assistant",
-              content: `Revision error: ${err.message}`,
+              content: errMsg,
             },
           },
         });
+        await onMessageComplete(errMsg);
+      } finally {
+        clearProjectRun(projectIdStr);
       }
     })();
 
@@ -1247,8 +1458,6 @@ export async function reviseProjectEndpoint(req, res) {
   }
 }
 
-// GET /api/projects/:id/deploy-bundle
-// Returns sanitized full-stack files + production docker-compose.yml & README (strips any raw secrets)
 export async function getDeployBundle(req, res) {
   try {
     const project = await Project.findOne({
@@ -1260,7 +1469,6 @@ export async function getDeployBundle(req, res) {
 
     const bundle = {};
     for (const [filePath, entry] of Object.entries(project.files || {})) {
-      // Never export live .env files — only .env.example
       if (filePath.endsWith("/.env") || filePath === ".env") continue;
       bundle[filePath] = typeof entry === "string" ? entry : entry.content || "";
     }
@@ -1274,24 +1482,24 @@ services:
     image: mongo:7
     restart: unless-stopped
     volumes:
-- mongo_data:/data/db
+      - mongo_data:/data/db
 
   server:
     build: ./server
     ports:
-- "5000:5000"
+      - "5000:5000"
     environment:
-- PORT=5000
-- MONGODB_URI=mongodb://mongo:27017/${project.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}
+      - PORT=5000
+      - MONGODB_URI=mongodb://mongo:27017/${project.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}
     depends_on:
-- mongo
+      - mongo
 
   client:
     build: ./client
     ports:
-- "5173:5173"
+      - "5173:5173"
     depends_on:
-- server
+      - server
 
 volumes:
   mongo_data:
@@ -1317,8 +1525,6 @@ ${project.description}
   }
 }
 
-// POST /api/projects/:id/export-bundle
-// Builds and streams a .zip archive of project files for Marketplace publishing
 export async function exportProjectBundle(req, res) {
   try {
     const projectId = req.params.id;

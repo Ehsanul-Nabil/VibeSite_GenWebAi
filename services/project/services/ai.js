@@ -30,6 +30,29 @@ const llm = new ChatOpenAI({
   maxRetries: 2,
 });
 
+export class GenerationCancelledError extends Error {
+  constructor(message = "Generation stopped by user") {
+    super(message);
+    this.name = "GenerationCancelledError";
+    this.code = "GENERATION_CANCELLED";
+  }
+}
+
+export function isGenerationCancelled(err) {
+  return (
+    err?.name === "GenerationCancelledError" ||
+    err?.name === "AbortError" ||
+    err?.code === "GENERATION_CANCELLED" ||
+    /stopped by user|aborted/i.test(err?.message || "")
+  );
+}
+
+function throwIfAborted(signal, isCancelled) {
+  if (signal?.aborted || (typeof isCancelled === "function" && isCancelled())) {
+    throw new GenerationCancelledError();
+  }
+}
+
 function extractTextContent(response) {
   if (!response) return "";
   let text = "";
@@ -159,6 +182,77 @@ function extractChunkText(chunk) {
   return "";
 }
 
+// Reusable native stream helper with abort support and throttled progressive emission
+async function streamModelResponse(
+  messages,
+  {
+    onChunk,
+    throttleMs = 80,
+    signal,
+    isCancelled,
+    onAbortController,
+  } = {}
+) {
+  throwIfAborted(signal, isCancelled);
+
+  const localController = new AbortController();
+  if (onAbortController) {
+    onAbortController(localController);
+  }
+
+  const onExternalAbort = () => localController.abort();
+  if (signal) {
+    if (signal.aborted) {
+      localController.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  let fullText = "";
+  let lastEmitAt = 0;
+
+  try {
+    const stream = await llm.stream(messages, {
+      signal: localController.signal,
+    });
+
+    for await (const chunk of stream) {
+      throwIfAborted(signal, isCancelled);
+      if (localController.signal.aborted) {
+        throw new GenerationCancelledError();
+      }
+
+      const piece = extractChunkText(chunk);
+      if (!piece) continue;
+      fullText += piece;
+
+      const now = Date.now();
+      if (onChunk && now - lastEmitAt >= throttleMs) {
+        lastEmitAt = now;
+        await onChunk(fullText, piece);
+      }
+    }
+
+    throwIfAborted(signal, isCancelled);
+
+    if (onChunk && fullText.length > 0) {
+      await onChunk(fullText, "");
+    }
+
+    return fullText;
+  } catch (err) {
+    if (isGenerationCancelled(err) || localController.signal.aborted) {
+      throw new GenerationCancelledError();
+    }
+    throw err;
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
 // Helper: Generate a single file using live streaming + post-generation validation
 async function generateSingleFile(
   file,
@@ -167,6 +261,8 @@ async function generateSingleFile(
   alreadyGeneratedFiles,
   callbacks = {}
 ) {
+  throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
+
   const system = buildFileCodeSystem(plan.files, alreadyGeneratedFiles, {
     generationMode: plan.generationMode,
     stackConfig: plan.stackConfig,
@@ -180,31 +276,27 @@ async function generateSingleFile(
 
   console.log(`[LangChain] Streaming ${layer} file: ${cleanTargetPath}...`);
 
-  let rawStreamed = "";
-  let lastChunkEmit = 0;
-
-  const stream = await llm.stream([
-    new SystemMessage(
-      `${system}\n\nCRITICAL FORMATTING RULE: Output ONLY the complete, properly indented multi-line source code for ${cleanTargetPath}. Use standard newline characters (\\n) and 2-space indentation. Do NOT wrap in JSON, do NOT omit newlines, and do NOT put multiple statements on one line.`
-    ),
-    new HumanMessage(userMsg),
-  ]);
-
-  for await (const chunk of stream) {
-    const piece = extractChunkText(chunk);
-    if (!piece) continue;
-    rawStreamed += piece;
-
-    const now = Date.now();
-    if (callbacks?.onFileChunk && now - lastChunkEmit >= 120) {
-      lastChunkEmit = now;
-      await callbacks.onFileChunk(cleanTargetPath, rawStreamed);
+  const rawStreamed = await streamModelResponse(
+    [
+      new SystemMessage(
+        `${system}\n\nCRITICAL FORMATTING RULE: Output ONLY the complete, properly indented multi-line source code for ${cleanTargetPath}. Use standard newline characters (\\n) and 2-space indentation. Do NOT wrap in JSON, do NOT omit newlines, and do NOT put multiple statements on one line.`
+      ),
+      new HumanMessage(userMsg),
+    ],
+    {
+      throttleMs: 120,
+      signal: callbacks?.signal,
+      isCancelled: callbacks?.isCancelled,
+      onAbortController: callbacks?.onAbortController,
+      onChunk: async (accumulated) => {
+        if (callbacks?.onFileChunk) {
+          await callbacks.onFileChunk(cleanTargetPath, accumulated);
+        }
+      },
     }
-  }
+  );
 
-  if (callbacks?.onFileChunk && rawStreamed) {
-    await callbacks.onFileChunk(cleanTargetPath, rawStreamed);
-  }
+  throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
 
   let code = normalizeContent(extractTextContent({ content: rawStreamed }));
   if (!code || code.trim().length < 10) {
@@ -235,7 +327,7 @@ async function generateSingleFile(
   }
 
   console.log(`[LangChain] Created file: ${cleanTargetPath} (${code.length} chars)`);
-  await new Promise((resolve) => setTimeout(resolve, 400));
+  await new Promise((resolve) => setTimeout(resolve, 250));
   return { path: cleanTargetPath, code };
 }
 
@@ -262,11 +354,17 @@ const MernGraphState = Annotation.Root({
 
 // Node 1: Multi-Mode Software Architect (Mode A: Frontend, Mode B: MERN, Mode C: Custom Stack)
 async function architectNode(state) {
+  throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
   console.log("[LangGraph:Architect] Planning project architecture...");
 
-  const response = await llm.invoke([
-    new SystemMessage(
-      `${FILE_PLAN_SYSTEM}\n\nCRITICAL OUTPUT RULE: Return ONLY a single valid JSON object with these exact top-level keys:
+  if (state.callbacks?.onStatusMessage) {
+    await state.callbacks.onStatusMessage("Planning architecture & file blueprint...");
+  }
+
+  const streamedPlanText = await streamModelResponse(
+    [
+      new SystemMessage(
+        `${FILE_PLAN_SYSTEM}\n\nCRITICAL OUTPUT RULE: Return ONLY a single valid JSON object with these exact top-level keys:
 - "projectName" (string)
 - "projectDescription" (string)
 - "generationMode" ("frontend_only" | "fullstack_mern" | "custom_stack")
@@ -278,11 +376,25 @@ async function architectNode(state) {
 - "files" (array of { "path": string, "layer": "frontend" | "backend", "description": string })
 
 Do NOT wrap in markdown code fences or include any text outside the JSON.`
-    ),
-    new HumanMessage(`Create the complete project architecture plan for:\n${state.prompt}`),
-  ]);
+      ),
+      new HumanMessage(`Create the complete project architecture plan for:\n${state.prompt}`),
+    ],
+    {
+      throttleMs: 120,
+      signal: state.callbacks?.signal,
+      isCancelled: state.callbacks?.isCancelled,
+      onAbortController: state.callbacks?.onAbortController,
+      onChunk: async (accumulated) => {
+        if (state.callbacks?.onPlanChunk) {
+          await state.callbacks.onPlanChunk(accumulated);
+        }
+      },
+    }
+  );
 
-  const cleanedText = sanitizeJsonLikeText(extractTextContent(response));
+  throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
+
+  const cleanedText = sanitizeJsonLikeText(extractTextContent({ content: streamedPlanText }));
 
   let parsedJson;
   try {
@@ -298,10 +410,8 @@ Do NOT wrap in markdown code fences or include any text outside the JSON.`
     }
   }
 
-  // Unwrap if model nested the plan under a root key (e.g., { plan: { ... } })
   const raw = parsedJson.plan && typeof parsedJson.plan === "object" ? parsedJson.plan : parsedJson;
 
-  // Normalize keys & types so minor LLM naming variations pass FilePlanSchema cleanly
   const isFullStack =
     typeof raw.isFullStack === "boolean"
       ? raw.isFullStack
@@ -384,8 +494,10 @@ Do NOT wrap in markdown code fences or include any text outside the JSON.`
   return { plan };
 }
 
-// Node 2: Backend Builder (Generates Server Models, Routes, & Entry Point first)
+// Node 2: Backend Builder
 async function backendBuilderNode(state) {
+  throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
+
   const plan = state.plan;
   if (!plan || plan.generationMode === "frontend_only" || !plan.isFullStack) {
     return { files: {}, failedFiles: [] };
@@ -411,6 +523,7 @@ async function backendBuilderNode(state) {
   await pMap(
     backendFiles,
     async (file) => {
+      throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
       try {
         if (state.callbacks?.onFileStart) {
           await state.callbacks.onFileStart(file.path);
@@ -427,6 +540,9 @@ async function backendBuilderNode(state) {
           await state.callbacks.onFileComplete(res.path, res.code);
         }
       } catch (err) {
+        if (isGenerationCancelled(err)) {
+          throw new GenerationCancelledError();
+        }
         const msg = err?.message || String(err);
         if (msg.includes("free-models-per-day")) {
           throw new Error(
@@ -443,8 +559,10 @@ async function backendBuilderNode(state) {
   return { files: built, failedFiles: failed };
 }
 
-// Node 3: Frontend Builder (Receives generated Backend files + API contract)
+// Node 3: Frontend Builder
 async function frontendBuilderNode(state) {
+  throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
+
   const frontendFiles = (state.plan.files || []).filter(
     (f) => f.layer === "frontend" || f.path.startsWith("/client/")
   );
@@ -461,6 +579,7 @@ async function frontendBuilderNode(state) {
   await pMap(
     frontendFiles,
     async (file) => {
+      throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
       try {
         if (state.callbacks?.onFileStart) {
           await state.callbacks.onFileStart(file.path);
@@ -477,6 +596,9 @@ async function frontendBuilderNode(state) {
           await state.callbacks.onFileComplete(res.path, res.code);
         }
       } catch (err) {
+        if (isGenerationCancelled(err)) {
+          throw new GenerationCancelledError();
+        }
         const msg = err?.message || String(err);
         if (msg.includes("free-models-per-day")) {
           throw new Error(
@@ -493,8 +615,10 @@ async function frontendBuilderNode(state) {
   return { files: built, failedFiles: failed };
 }
 
-// Node 4: Self-Healing Repair Node (Retries any failed files up to 2 rounds)
+// Node 4: Self-Healing Repair Node
 async function repairNode(state) {
+  throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
+
   const nextRound = state.retryRound + 1;
   console.log(
     `[LangGraph:Repair] Retry round ${nextRound}/2 for ${state.failedFiles.length} files: ${state.failedFiles
@@ -508,6 +632,7 @@ async function repairNode(state) {
   await pMap(
     state.failedFiles,
     async (file) => {
+      throwIfAborted(state.callbacks?.signal, state.callbacks?.isCancelled);
       try {
         if (state.callbacks?.onFileStart) {
           await state.callbacks.onFileStart(file.path);
@@ -524,6 +649,9 @@ async function repairNode(state) {
           await state.callbacks.onFileComplete(res.path, res.code);
         }
       } catch (err) {
+        if (isGenerationCancelled(err)) {
+          throw new GenerationCancelledError();
+        }
         const msg = err?.message || String(err);
         if (msg.includes("free-models-per-day")) {
           throw new Error(
@@ -568,17 +696,24 @@ const mernWorkflow = new StateGraph(MernGraphState)
 // --- 4. Exported Service Functions ---
 
 export async function generateProject(prompt, callbacks) {
-  const result = await mernWorkflow.invoke({ prompt, callbacks });
-  const files = { ...result.files };
+  try {
+    const result = await mernWorkflow.invoke({ prompt, callbacks });
+    const files = { ...result.files };
 
-  if (!files["/client/App.js"] && !files["/client/App.tsx"]) {
-    throw new Error("LangGraph AI did not generate /client/App.js entry point");
+    if (!files["/client/App.js"] && !files["/client/App.tsx"]) {
+      throw new Error("LangGraph AI did not generate /client/App.js entry point");
+    }
+
+    return {
+      files,
+      description: result.plan?.projectDescription || prompt,
+    };
+  } catch (err) {
+    if (isGenerationCancelled(err)) {
+      throw new GenerationCancelledError();
+    }
+    throw err;
   }
-
-  return {
-    files,
-    description: result.plan?.projectDescription || prompt,
-  };
 }
 
 export async function resumeIncompleteProject({
@@ -590,7 +725,12 @@ export async function resumeIncompleteProject({
   onFileStart,
   onFileChunk,
   onFileComplete,
+  signal,
+  isCancelled,
+  onAbortController,
 }) {
+  throwIfAborted(signal, isCancelled);
+
   const isFullStack = planFiles.some(
     (f) => f.layer === "backend" || f.path?.startsWith("/server/")
   );
@@ -605,7 +745,6 @@ export async function resumeIncompleteProject({
     files: planFiles.filter((f) => !f.path?.includes("*")),
   };
 
-  // Only generate files that are missing or still placeholders
   const missingFiles = plan.files.filter((f) => {
     const cleanPath = f.path.startsWith("/") ? f.path : `/${f.path}`;
     const entry = existingFiles[cleanPath];
@@ -620,7 +759,6 @@ export async function resumeIncompleteProject({
     );
   });
 
-  // Keep already-completed files as context so new files match their imports/routes
   const completedFiles = {};
   for (const [p, entry] of Object.entries(existingFiles)) {
     const code = typeof entry === "string" ? entry : entry?.content || "";
@@ -637,9 +775,13 @@ export async function resumeIncompleteProject({
   }
 
   for (const file of missingFiles) {
+    throwIfAborted(signal, isCancelled);
     if (onFileStart) await onFileStart(file.path);
     const res = await generateSingleFile(file, plan, prompt, completedFiles, {
       onFileChunk,
+      signal,
+      isCancelled,
+      onAbortController,
     });
     completedFiles[res.path] = res.code;
     if (onFileComplete) await onFileComplete(res.path, res.code);
@@ -651,7 +793,15 @@ export async function resumeIncompleteProject({
   };
 }
 
-export async function reviseProject(prompt, manifest, relevantFiles, recentMessages) {
+export async function reviseProject(
+  prompt,
+  manifest,
+  relevantFiles,
+  recentMessages,
+  callbacks = {}
+) {
+  throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
+
   const contextParts = [];
 
   contextParts.push("## Current Project Files (manifest)");
@@ -679,43 +829,47 @@ export async function reviseProject(prompt, manifest, relevantFiles, recentMessa
     `\n## Revision Request\n${prompt}\n\nKeep each "replace" or "content" snippet concise and properly JSON-escaped.`
   );
 
-  console.log("[LangChain] Revising Full-Stack project...");
+  console.log("[LangChain] Streaming project revision...");
   const messages = [
-    new SystemMessage(REVISE_SYSTEM),
+    new SystemMessage(
+      `${REVISE_SYSTEM}\n\nReturn ONLY a valid JSON object matching { "description": string, "operations": [{ "op": "create" | "update" | "delete", "path": string, "search"?: string, "replace"?: string, "content"?: string }] }. Properly escape all newlines (\\n) and quotes (\\") inside JSON strings.`
+    ),
     new HumanMessage(contextParts.join("\n")),
   ];
 
+  const streamedRaw = await streamModelResponse(messages, {
+    throttleMs: 90,
+    signal: callbacks?.signal,
+    isCancelled: callbacks?.isCancelled,
+    onAbortController: callbacks?.onAbortController,
+    onChunk: async (accumulated) => {
+      // Stream human-readable progress / extracted description progressively
+      const descMatch = accumulated.match(/"description"\s*:\s*"((?:\\.|[^"\\])*)/);
+      if (callbacks?.onTextChunk) {
+        const preview = descMatch
+          ? descMatch[1].replace(/\\n/g, "\n").replace(/\\"/g, '"')
+          : "Analyzing requested changes and generating file patches...";
+        await callbacks.onTextChunk(preview, accumulated);
+      }
+    },
+  });
+
+  throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
+
+  const rawText = extractTextContent({ content: streamedRaw });
+  const repaired = repairTruncatedJson(rawText);
+  const validated = repaired ? RevisionResultSchema.safeParse(repaired) : null;
+
   let rawParsed;
-  try {
-    const structuredRevise = llm.withStructuredOutput(RevisionResultSchema, {
-      method: "functionCalling",
-    });
-    rawParsed = await structuredRevise.invoke(messages);
-  } catch (parseErr) {
-    console.warn("[LangChain] Structured revision parse failed, attempting fallback...");
-    const fallbackResponse = await llm.invoke([
-      new SystemMessage(
-        `${REVISE_SYSTEM}\n\nReturn ONLY a valid JSON object matching { "description": string, "operations": [{ "op": "create" | "update" | "delete", "path": string, "search"?: string, "replace"?: string, "content"?: string }] }. Properly escape all newlines (\\n) and quotes (\\") inside JSON strings.`
-      ),
-      new HumanMessage(contextParts.join("\n")),
-    ]);
-
-    const rawText = extractTextContent(fallbackResponse);
-    const repaired = repairTruncatedJson(rawText);
-    const validated = repaired ? RevisionResultSchema.safeParse(repaired) : null;
-
-    if (validated?.success) {
-      rawParsed = validated.data;
-    } else if (repaired && Array.isArray(repaired.operations)) {
-      rawParsed = {
-        description: repaired.description || "Applied partial revision",
-        operations: repaired.operations,
-      };
-    } else {
-      throw new Error(
-        `Revision model returned invalid/truncated output: ${parseErr.message}`
-      );
-    }
+  if (validated?.success) {
+    rawParsed = validated.data;
+  } else if (repaired && Array.isArray(repaired.operations)) {
+    rawParsed = {
+      description: repaired.description || "Applied partial revision",
+      operations: repaired.operations,
+    };
+  } else {
+    throw new Error("Revision model returned invalid or truncated output");
   }
 
   if (rawParsed && Array.isArray(rawParsed.operations)) {
@@ -858,67 +1012,150 @@ ${fullCode}
 
 // --- 5. Human-in-the-Loop Discovery & Approved Build Exports ---
 
-export async function runDiscoveryTurn({ prompt, conversationHistory, currentBrief }) {
-  const discoveryLlm = llm.withStructuredOutput(DiscoveryResponseSchema, {
-    method: "functionCalling",
-  });
+export async function runDiscoveryTurn(
+  { prompt, conversationHistory, currentBrief },
+  callbacks = {}
+) {
+  throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
 
   const system = `You are Nova, VibeSite Studio's Lead Full-Stack Software Architect.
 Before generating any code, refine the user's app idea in 1–2 quick, friendly turns:
 1. Propose a clear initial scope (Target Users, Core Features, Detected Stack Mode, and 2–3 Optional Add-ons).
 2. Ask 2–4 concise, high-impact clarifying questions (e.g., authentication needs, admin bulk upload, database preference, or optional add-ons).
 3. Provide 4–6 clickable quick-reply chips in 'quickReplies' so the user can answer with one click, plus always include "You decide" and "Looks good — generate plan".
-4. If the user says "you decide", "looks good", "approve", or answers your questions, set 'readyToPlan: true' and finalize the 'brief'.`;
+4. If the user says "you decide", "looks good", "approve", or answers your questions, set 'readyToPlan: true' and finalize the 'brief'.
+
+Return ONLY a valid JSON object matching:
+{
+  "assistantReply": string,
+  "quickReplies": string[],
+  "readyToPlan": boolean,
+  "brief": {
+    "projectName": string,
+    "summary": string,
+    "targetUsers": string[],
+    "selectedFeatures": string[],
+    "optionalAddOns": string[]
+  }
+}`;
 
   const userContext = `Latest User Message: ${prompt}
 Current Brief So Far: ${JSON.stringify(currentBrief || {})}
 Conversation History:
 ${(conversationHistory || []).map((m) => `${m.role}: ${m.content}`).join("\n")}`;
 
-  return discoveryLlm.invoke([
-    new SystemMessage(system),
-    new HumanMessage(userContext),
-  ]);
+  const streamedText = await streamModelResponse(
+    [new SystemMessage(system), new HumanMessage(userContext)],
+    {
+      throttleMs: 70,
+      signal: callbacks?.signal,
+      isCancelled: callbacks?.isCancelled,
+      onAbortController: callbacks?.onAbortController,
+      onChunk: async (accumulated) => {
+        if (!callbacks?.onTextChunk) return;
+        const replyMatch = accumulated.match(/"assistantReply"\s*:\s*"((?:\\.|[^"\\])*)/);
+        const liveReply = replyMatch
+          ? replyMatch[1].replace(/\\n/g, "\n").replace(/\\"/g, '"')
+          : "";
+        if (liveReply) {
+          await callbacks.onTextChunk(liveReply, accumulated);
+        }
+      },
+    }
+  );
+
+  throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
+
+  const cleaned = sanitizeJsonLikeText(extractTextContent({ content: streamedText }));
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    parsed = repairTruncatedJson(cleaned) || {};
+  }
+
+  const validated = DiscoveryResponseSchema.safeParse({
+    assistantReply:
+      parsed.assistantReply ||
+      "Let's refine your app scope. Would you like authentication, an admin dashboard, or export features?",
+    quickReplies: Array.isArray(parsed.quickReplies) && parsed.quickReplies.length > 0
+      ? parsed.quickReplies
+      : ["You decide", "Looks good — generate plan"],
+    readyToPlan: Boolean(parsed.readyToPlan),
+    brief: {
+      projectName: parsed.brief?.projectName || currentBrief?.projectName || "VibeSite App",
+      summary: parsed.brief?.summary || currentBrief?.summary || prompt,
+      targetUsers: Array.isArray(parsed.brief?.targetUsers)
+        ? parsed.brief.targetUsers
+        : currentBrief?.targetUsers || [],
+      selectedFeatures: Array.isArray(parsed.brief?.selectedFeatures)
+        ? parsed.brief.selectedFeatures
+        : currentBrief?.selectedFeatures || [],
+      optionalAddOns: Array.isArray(parsed.brief?.optionalAddOns)
+        ? parsed.brief.optionalAddOns
+        : currentBrief?.optionalAddOns || [],
+    },
+  });
+
+  if (validated.success) {
+    return validated.data;
+  }
+
+  return {
+    assistantReply:
+      parsed.assistantReply ||
+      "I've mapped out an initial plan for your app. Ready to generate the architecture?",
+    quickReplies: ["You decide", "Looks good — generate plan"],
+    readyToPlan: Boolean(parsed.readyToPlan),
+    brief: currentBrief || {},
+  };
 }
 
-export async function planMernArchitecture(briefPrompt) {
+export async function planMernArchitecture(briefPrompt, callbacks = null) {
   const state = await architectNode({
     prompt: briefPrompt,
-    callbacks: null,
+    callbacks,
   });
   return state.plan;
 }
 
 export async function buildMernFromPlan(plan, briefPrompt, callbacks) {
-  const buildGraph = new StateGraph(MernGraphState)
-    .addNode("backendBuilder", backendBuilderNode)
-    .addNode("frontendBuilder", frontendBuilderNode)
-    .addNode("repair", repairNode)
-    .addEdge(START, "backendBuilder")
-    .addEdge("backendBuilder", "frontendBuilder")
-    .addConditionalEdges("frontendBuilder", routeAfterGeneration, {
-      repair: "repair",
-      [END]: END,
-    })
-    .addConditionalEdges("repair", routeAfterGeneration, {
-      repair: "repair",
-      [END]: END,
-    })
-    .compile();
+  try {
+    const buildGraph = new StateGraph(MernGraphState)
+      .addNode("backendBuilder", backendBuilderNode)
+      .addNode("frontendBuilder", frontendBuilderNode)
+      .addNode("repair", repairNode)
+      .addEdge(START, "backendBuilder")
+      .addEdge("backendBuilder", "frontendBuilder")
+      .addConditionalEdges("frontendBuilder", routeAfterGeneration, {
+        repair: "repair",
+        [END]: END,
+      })
+      .addConditionalEdges("repair", routeAfterGeneration, {
+        repair: "repair",
+        [END]: END,
+      })
+      .compile();
 
-  const result = await buildGraph.invoke({
-    prompt: briefPrompt,
-    plan,
-    callbacks,
-  });
+    const result = await buildGraph.invoke({
+      prompt: briefPrompt,
+      plan,
+      callbacks,
+    });
 
-  const files = { ...result.files };
-  if (!files["/client/App.js"] && !files["/client/App.tsx"]) {
-    throw new Error("LangGraph AI did not generate /client/App.js entry point");
+    const files = { ...result.files };
+    if (!files["/client/App.js"] && !files["/client/App.tsx"]) {
+      throw new Error("LangGraph AI did not generate /client/App.js entry point");
+    }
+
+    return {
+      files,
+      description: plan?.projectDescription || briefPrompt,
+    };
+  } catch (err) {
+    if (isGenerationCancelled(err)) {
+      throw new GenerationCancelledError();
+    }
+    throw err;
   }
-
-  return {
-    files,
-    description: plan?.projectDescription || briefPrompt,
-  };
 }
