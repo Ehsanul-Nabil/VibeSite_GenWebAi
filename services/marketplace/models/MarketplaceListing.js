@@ -20,11 +20,53 @@ const GithubSourceSchema = new Schema(
   { _id: false }
 );
 
+const ArchiveSummarySchema = new Schema(
+  {
+    fileCount: { type: Number, default: 0, min: 0 },
+    files: [{ type: String, trim: true, maxlength: 500 }],
+    flaggedFiles: [{ type: String, trim: true, maxlength: 500 }],
+    detectedFramework: { type: String, default: "Web Project", trim: true, maxlength: 80 },
+  },
+  { _id: false }
+);
+
+const AiReviewSchema = new Schema(
+  {
+    accuracyScore: { type: Number, default: 0, min: 0, max: 100 },
+    correctionRate: { type: Number, default: 0, min: 0, max: 100 },
+    studioPermissionRecommendation: {
+      type: String,
+      default: "changes_recommended",
+      trim: true,
+    },
+    suggestions: [{ type: String, trim: true, maxlength: 500 }],
+    reasons: [{ type: String, trim: true, maxlength: 500 }],
+    model: { type: String, default: "", trim: true, maxlength: 120 },
+  },
+  { _id: false }
+);
+
 const ModerationSchema = new Schema(
   {
     reviewedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
     reviewedAt: { type: Date, default: null },
     feedback: { type: String, default: "", trim: true, maxlength: 2000 },
+    fullReport: { type: String, default: "", trim: true, maxlength: 20000 },
+    reviewScore: { type: Number, default: 0, min: 0, max: 100 },
+    studioPermissionGranted: { type: Boolean, default: false },
+    studioAccessStatus: {
+      type: String,
+      enum: ["pending", "granted", "denied", "revoked"],
+      default: "pending",
+    },
+    archiveSummary: {
+      type: ArchiveSummarySchema,
+      default: () => ({}),
+    },
+    aiReview: {
+      type: AiReviewSchema,
+      default: () => ({}),
+    },
   },
   { _id: false }
 );
@@ -98,6 +140,7 @@ const MarketplaceListingSchema = new Schema(
       default: "",
       maxlength: 20000,
     },
+    setupCommands: [{ type: String, trim: true, maxlength: 300 }],
     category: {
       type: String,
       enum: [
@@ -119,6 +162,7 @@ const MarketplaceListingSchema = new Schema(
       maxlength: 80,
     },
     techStack: [{ type: String, trim: true, maxlength: 50 }],
+    builtWith: [{ type: String, trim: true, maxlength: 80 }],
     features: [{ type: String, trim: true, maxlength: 200 }],
     requirements: [{ type: String, trim: true, maxlength: 200 }],
     pricingType: {
@@ -164,6 +208,17 @@ const MarketplaceListingSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: "MarketplaceProjectVersion",
       default: null,
+    },
+    studioPermissionGranted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    studioAccessStatus: {
+      type: String,
+      enum: ["pending", "granted", "denied", "revoked"],
+      default: "pending",
+      index: true,
     },
     status: {
       type: String,
@@ -219,14 +274,30 @@ MarketplaceListingSchema.index({
   shortSummary: "text",
   description: "text",
   techStack: "text",
+  builtWith: "text",
 });
 MarketplaceListingSchema.index({ status: 1, category: 1, createdAt: -1 });
 MarketplaceListingSchema.index({ status: 1, isFeatured: 1, trendingScore: -1 });
 MarketplaceListingSchema.index({ sellerId: 1, status: 1, updatedAt: -1 });
+MarketplaceListingSchema.index({ status: 1, studioPermissionGranted: 1 });
 
-MarketplaceListingSchema.pre("validate", function normalizePricing() {
+MarketplaceListingSchema.pre("validate", function normalizePricingAndStudio() {
   if (this.pricingType === "free") {
     this.priceAmount = 0;
+  }
+
+  if (this.moderation) {
+    if (typeof this.moderation.studioPermissionGranted === "boolean") {
+      this.studioPermissionGranted = this.moderation.studioPermissionGranted;
+    } else {
+      this.moderation.studioPermissionGranted = Boolean(this.studioPermissionGranted);
+    }
+
+    if (this.moderation.studioAccessStatus) {
+      this.studioAccessStatus = this.moderation.studioAccessStatus;
+    } else if (this.studioAccessStatus) {
+      this.moderation.studioAccessStatus = this.studioAccessStatus;
+    }
   }
 });
 

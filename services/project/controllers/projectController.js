@@ -2,6 +2,8 @@ import { Project } from "../models/Project.js";
 import crypto from "crypto";
 import axios from "axios";
 import { publishToQueue } from "../config/rabbitmq.js";
+import JSZip from "jszip";
+import mongoose from "mongoose";
 import {
   generateProject,
   generateInlineEdit,
@@ -11,6 +13,8 @@ import {
   reviseProject,
 } from "../services/ai.js";
 import { runAutonomousVerifyAndRepair } from "../services/autonomousAgent.js";
+
+
 
 const EXECUTOR_URL = process.env.EXECUTOR_SERVICE_URL || "http://localhost:4004";
 
@@ -1153,5 +1157,94 @@ ${project.description}
     });
   } catch (err) {
     return res.status(500).json({ error: err.message });
+  }
+}
+
+
+// POST /api/projects/:id/export-bundle
+// Builds and streams a .zip archive of project files for Marketplace publishing
+export async function exportProjectBundle(req, res) {
+  try {
+    const projectId = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(projectId)) {
+      return res.status(404).json({ error: "Project not found" });
+    }
+
+    const requestedUserId =
+      req.user?.userId || req.user?.id || req.body?.userId || req.header("x-user-id");
+
+    const project = await Project.findById(projectId).lean();
+    if (!project) {
+      return res.status(404).json({ error: "Project not found" });
+    }
+
+    if (
+      requestedUserId &&
+      project.owner &&
+      String(project.owner) !== String(requestedUserId)
+    ) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const rawEntries =
+      project.files instanceof Map
+        ? Array.from(project.files.entries())
+        : Object.entries(project.files || {});
+
+    const zip = new JSZip();
+    let fileCount = 0;
+
+    for (const [rawPath, entry] of rawEntries) {
+      if (!rawPath || rawPath.includes("*")) continue;
+      if (rawPath === ".env" || rawPath.endsWith("/.env")) continue;
+
+      const cleanPath = String(rawPath).replace(/^\/+/, "");
+      if (
+        !cleanPath ||
+        cleanPath.split("/").some((seg) =>
+          ["node_modules", ".git", ".next", "dist", "build", ".turbo"].includes(seg)
+        )
+      ) {
+        continue;
+      }
+
+      const content =
+        typeof entry === "string"
+          ? entry
+          : entry instanceof Map
+          ? entry.get("content") ?? ""
+          : entry?.content ?? "";
+
+      zip.file(cleanPath, content);
+      fileCount += 1;
+    }
+
+    if (fileCount === 0) {
+      return res.status(400).json({ error: "Project has no exportable files" });
+    }
+
+    const zipBuffer = await zip.generateAsync({
+      type: "nodebuffer",
+      compression: "DEFLATE",
+      compressionOptions: { level: 6 },
+    });
+
+    const safeName =
+      String(project.name || "studio-project")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-|-$/g, "") || "studio-project";
+
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeName}.zip"`
+    );
+    return res.status(200).send(zipBuffer);
+  } catch (err) {
+    console.error("[Export Bundle Error]:", err);
+    return res
+      .status(500)
+      .json({ error: err.message || "Failed to export project bundle" });
   }
 }

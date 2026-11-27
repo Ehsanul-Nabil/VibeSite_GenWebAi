@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { z } from "zod";
 import {
   MarketplaceListing,
@@ -5,12 +6,29 @@ import {
   MarketplaceReview,
 } from "../models/index.js";
 
+const CATEGORY_ALIASES = {
+  all: "all",
+  website: "websites",
+  websites: "websites",
+  landing: "websites",
+  frontend: "websites",
+  saas: "saas",
+  dashboard: "dashboards",
+  dashboards: "dashboards",
+  ecommerce: "ecommerce",
+  "e-commerce": "ecommerce",
+  store: "ecommerce",
+  mern: "mern",
+  fullstack: "mern",
+  nextjs: "nextjs",
+  "next.js": "nextjs",
+  other: "other",
+  backend: "other",
+};
+
 const listQuerySchema = z.object({
   q: z.string().trim().max(120).optional().default(""),
-  category: z
-    .enum(["all", "websites", "saas", "dashboards", "ecommerce", "mern", "nextjs", "other"])
-    .optional()
-    .default("all"),
+  category: z.string().trim().max(40).optional().default("all"),
   framework: z.string().trim().max(80).optional().default(""),
   pricingType: z.enum(["all", "free", "paid"]).optional().default("all"),
   featured: z.enum(["true", "false"]).optional(),
@@ -28,6 +46,21 @@ function resolveUserId(user) {
   return user.id || user.userId || user._id || user.sub || null;
 }
 
+function buildIdOrSlugQuery(rawParam) {
+  const value = String(rawParam || "").trim();
+  if (!value) return null;
+  const normalizedSlug = value.toLowerCase();
+  if (mongoose.Types.ObjectId.isValid(value)) {
+    return { $or: [{ _id: value }, { slug: normalizedSlug }, { slug: value }] };
+  }
+  return { $or: [{ slug: normalizedSlug }, { slug: value }] };
+}
+
+function normalizeCategoryFilter(rawCategory) {
+  const key = String(rawCategory || "all").trim().toLowerCase();
+  return CATEGORY_ALIASES[key] || null;
+}
+
 const SORT_OPTIONS = {
   trending: { trendingScore: -1, salesCount: -1, createdAt: -1 },
   newest: { createdAt: -1 },
@@ -43,12 +76,14 @@ const PUBLIC_CARD_PROJECTION = {
   category: 1,
   detectedFramework: 1,
   techStack: 1,
+  builtWith: 1,
   pricingType: 1,
   priceAmount: 1,
   currency: 1,
   licenceType: 1,
   demoUrl: 1,
   thumbnailUrl: 1,
+  screenshots: { $slice: 1 },
   sellerId: 1,
   sellerName: 1,
   sourceStudioProjectId: 1,
@@ -76,7 +111,7 @@ export async function getMarketplaceListings(req, res, next) {
 
     const {
       q,
-      category,
+      category: rawCategory,
       framework,
       pricingType,
       featured,
@@ -86,6 +121,17 @@ export async function getMarketplaceListings(req, res, next) {
       limit,
     } = parsed.data;
 
+    const category = normalizeCategoryFilter(rawCategory);
+    if (!category) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: "INVALID_CATEGORY",
+          message: `Unsupported category filter: ${rawCategory}`,
+        },
+      });
+    }
+
     const filter = { status: "approved" };
 
     if (category !== "all") {
@@ -93,7 +139,17 @@ export async function getMarketplaceListings(req, res, next) {
     }
 
     if (framework) {
-      filter.detectedFramework = new RegExp(`^${escapeRegex(framework)}$`, "i");
+      const frameworkRegex = new RegExp(`^${escapeRegex(framework)}$`, "i");
+      filter.$and = [
+        ...(filter.$and || []),
+        {
+          $or: [
+            { detectedFramework: frameworkRegex },
+            { techStack: frameworkRegex },
+            { builtWith: frameworkRegex },
+          ],
+        },
+      ];
     }
 
     if (pricingType === "free" || pricingType === "paid") {
@@ -108,46 +164,51 @@ export async function getMarketplaceListings(req, res, next) {
       filter.trendingScore = { $gt: 0 };
     }
 
-    let queryBuilder;
-    let countFilter = { ...filter };
+    const skip = (page - 1) * limit;
 
     if (q) {
-      // Try full-text search first; if no text index match, gracefully fall back to regex on title/summary/stack
-      countFilter = { ...filter, $text: { $search: q } };
-      let total = await MarketplaceListing.countDocuments(countFilter);
+      let queryFilter = { ...filter, $text: { $search: q } };
+      let total = await MarketplaceListing.countDocuments(queryFilter);
+      let usedTextSearch = total > 0;
 
-      if (total === 0) {
+      if (!usedTextSearch) {
         const regex = new RegExp(escapeRegex(q), "i");
-        countFilter = {
+        queryFilter = {
           ...filter,
-          $or: [
-            { title: regex },
-            { shortSummary: regex },
-            { techStack: regex },
-            { detectedFramework: regex },
+          $and: [
+            ...(filter.$and || []),
+            {
+              $or: [
+                { title: regex },
+                { shortSummary: regex },
+                { techStack: regex },
+                { builtWith: regex },
+                { detectedFramework: regex },
+              ],
+            },
           ],
         };
-        total = await MarketplaceListing.countDocuments(countFilter);
+        total = await MarketplaceListing.countDocuments(queryFilter);
       }
 
-      const skip = (page - 1) * limit;
       const sortSpec =
-        sort === "trending" && countFilter.$text
+        sort === "trending" && usedTextSearch
           ? { score: { $meta: "textScore" }, trendingScore: -1, createdAt: -1 }
           : SORT_OPTIONS[sort] || SORT_OPTIONS.trending;
 
-      queryBuilder = MarketplaceListing.find(
-        countFilter,
-        countFilter.$text ? { ...PUBLIC_CARD_PROJECTION, score: { $meta: "textScore" } } : PUBLIC_CARD_PROJECTION
-      )
+      const projection = usedTextSearch
+        ? { ...PUBLIC_CARD_PROJECTION, score: { $meta: "textScore" } }
+        : PUBLIC_CARD_PROJECTION;
+
+      const items = await MarketplaceListing.find(queryFilter, projection)
         .sort(sortSpec)
         .skip(skip)
         .limit(limit)
         .lean();
 
-      const items = await queryBuilder;
       return res.json({
         success: true,
+        category,
         items,
         pagination: {
           page,
@@ -158,7 +219,6 @@ export async function getMarketplaceListings(req, res, next) {
       });
     }
 
-    const skip = (page - 1) * limit;
     const [items, total] = await Promise.all([
       MarketplaceListing.find(filter, PUBLIC_CARD_PROJECTION)
         .sort(SORT_OPTIONS[sort] || SORT_OPTIONS.trending)
@@ -170,6 +230,7 @@ export async function getMarketplaceListings(req, res, next) {
 
     return res.json({
       success: true,
+      category,
       items,
       pagination: {
         page,
@@ -185,19 +246,21 @@ export async function getMarketplaceListings(req, res, next) {
 
 export async function getMarketplaceListingBySlug(req, res, next) {
   try {
-    const slug = String(req.params.slug || "").trim().toLowerCase();
-    if (!slug) {
+    const rawIdOrSlug = String(req.params.slug || req.params.id || "").trim();
+    const lookupQuery = buildIdOrSlugQuery(rawIdOrSlug);
+    if (!lookupQuery) {
       return res.status(400).json({
         success: false,
-        error: { code: "INVALID_SLUG", message: "Listing slug is required" },
+        error: { code: "INVALID_SLUG", message: "Listing slug or ID is required" },
       });
     }
 
-    const listing = await MarketplaceListing.findOne({ slug })
+    const listing = await MarketplaceListing.findOne(lookupQuery)
       .select("-moderation.reviewedBy")
       .populate({
         path: "activeVersionId",
-        select: "version changelog detectedFramework detectedStack fileSizeBytes status createdAt",
+        select:
+          "version changelog detectedFramework detectedStack fileSizeBytes status createdAt",
       })
       .lean();
 
@@ -209,7 +272,9 @@ export async function getMarketplaceListingBySlug(req, res, next) {
     }
 
     const userId = resolveUserId(req.user);
-    const isOwner = Boolean(userId && String(listing.sellerId) === String(userId));
+    const isOwner = Boolean(
+      userId && String(listing.sellerId) === String(userId)
+    );
     const isAdmin = String(req.user?.role || "").toLowerCase() === "admin";
 
     if (listing.status !== "approved" && !isOwner && !isAdmin) {
@@ -237,17 +302,13 @@ export async function getMarketplaceListingBySlug(req, res, next) {
       .lean();
 
     const hasPurchased = Boolean(purchase);
-    const hasAccess = Boolean(
-      isOwner ||
-        isAdmin ||
-        hasPurchased ||
-        (listing.pricingType === "free" && listing.status === "approved")
-    );
+    const hasAccess = Boolean(isOwner || isAdmin || hasPurchased);
 
-    // Strip moderation feedback from public non-owner/non-admin responses
     const sanitizedListing = { ...listing };
     if (!isOwner && !isAdmin) {
       delete sanitizedListing.moderation;
+      delete sanitizedListing.studioPermissionGranted;
+      delete sanitizedListing.studioAccessStatus;
     }
 
     return res.json({

@@ -97,6 +97,7 @@ import CreateAgent from './pages/automate/CreateAgent';
 import Integration from './pages/automate/Integration';
 import WorkspaceIDE from './pages/WorkspaceIDE';
 import CreateProject from './pages/CreateProject';
+import MarketplaceCheckoutPage from './pages/marketplace/MarketplaceCheckoutPage';
 
 const App = () => {
   return (
@@ -116,6 +117,7 @@ const App = () => {
           <Route path="/marketplace/seller" element={<SellerDashboardPage />} />
           <Route path="/marketplace/purchases" element={<PurchasesPage />} />
           <Route path="/marketplace/admin" element={<AdminModerationPage />} />
+          <Route path="/marketplace/checkout/:idOrSlug" element={<MarketplaceCheckoutPage />}/>
           <Route
             path="/marketplace/listings/:idOrSlug"
             element={<ListingDetailPage />}

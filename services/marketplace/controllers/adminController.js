@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { z } from "zod";
 import {
   MarketplaceListing,
@@ -9,6 +10,10 @@ const moderateSchema = z.object({
   feedback: z.string().trim().max(2000).optional().default(""),
   reason: z.string().trim().max(2000).optional().default(""),
   studioUploadPermission: z.boolean().optional(),
+  studioPermissionGranted: z.boolean().optional(),
+  studioAccessStatus: z
+    .enum(["pending", "granted", "denied", "revoked"])
+    .optional(),
   isFeatured: z.boolean().optional(),
   trendingScore: z.coerce.number().min(0).max(100000).optional(),
 });
@@ -45,7 +50,7 @@ export async function getModerationListings(req, res, next) {
       .populate({
         path: "activeVersionId",
         select:
-          "version changelog fileSizeBytes sha256 detectedFramework securityScan status createdAt",
+          "version changelog fileSizeBytes sha256 detectedFramework archiveManifest securityScan status createdAt",
       })
       .lean();
 
@@ -74,6 +79,16 @@ export async function moderateListing(req, res, next) {
       });
     }
 
+    if (!mongoose.Types.ObjectId.isValid(req.params.listingId)) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: "INVALID_LISTING_ID",
+          message: "Invalid marketplace listing ID",
+        },
+      });
+    }
+
     const listing = await MarketplaceListing.findById(req.params.listingId);
     if (!listing) {
       return res.status(404).json({
@@ -82,8 +97,16 @@ export async function moderateListing(req, res, next) {
       });
     }
 
-    const { decision, feedback, reason, studioUploadPermission, isFeatured, trendingScore } =
-      parsed.data;
+    const {
+      decision,
+      feedback,
+      reason,
+      studioUploadPermission,
+      studioPermissionGranted,
+      studioAccessStatus,
+      isFeatured,
+      trendingScore,
+    } = parsed.data;
     const effectiveFeedback = (feedback || reason || "").trim();
     const reviewerId = resolveUserId(req.user);
 
@@ -92,32 +115,55 @@ export async function moderateListing(req, res, next) {
         success: false,
         error: {
           code: "FEEDBACK_REQUIRED",
-          message: "Please provide feedback or a reason when rejecting a listing",
+          message:
+            "Please provide feedback or a reason when rejecting a listing",
         },
       });
     }
 
     const isApproved = decision === "approve";
     const nextStatus = isApproved ? "approved" : "rejected";
-    const grantedStudioPermission =
-      typeof studioUploadPermission === "boolean" ? studioUploadPermission : isApproved;
+
+    const explicitPermission =
+      typeof studioPermissionGranted === "boolean"
+        ? studioPermissionGranted
+        : typeof studioUploadPermission === "boolean"
+        ? studioUploadPermission
+        : isApproved;
+
+    const grantedStudioPermission = isApproved ? explicitPermission : false;
+    const nextStudioAccessStatus = isApproved
+      ? studioAccessStatus || (grantedStudioPermission ? "granted" : "denied")
+      : studioAccessStatus && studioAccessStatus !== "granted"
+      ? studioAccessStatus
+      : "denied";
 
     const existingModeration =
       listing.moderation && typeof listing.moderation.toObject === "function"
         ? listing.moderation.toObject()
         : listing.moderation || {};
 
+    const resolvedFeedback =
+      effectiveFeedback ||
+      (isApproved
+        ? grantedStudioPermission
+          ? "Approved by admin — VibeSite Studio upload permission granted."
+          : "Approved by admin without VibeSite Studio upload permission."
+        : "Rejected by admin.");
+
     listing.status = nextStatus;
+    listing.studioPermissionGranted = grantedStudioPermission;
+    listing.studioAccessStatus = nextStudioAccessStatus;
     listing.moderation = {
       ...existingModeration,
       reviewedBy: reviewerId || null,
       reviewedAt: new Date(),
       studioUploadPermission: grantedStudioPermission,
-      feedback:
-        effectiveFeedback ||
-        (isApproved
-          ? "Approved by admin — VibeSite Studio upload permission granted."
-          : "Rejected by admin."),
+      studioPermissionGranted: grantedStudioPermission,
+      studioAccessStatus: nextStudioAccessStatus,
+      feedback: resolvedFeedback,
+      fullReport:
+        effectiveFeedback || existingModeration.fullReport || resolvedFeedback,
     };
 
     if (typeof isFeatured === "boolean") {
@@ -138,6 +184,8 @@ export async function moderateListing(req, res, next) {
     return res.json({
       success: true,
       studioUploadPermission: grantedStudioPermission,
+      studioPermissionGranted: grantedStudioPermission,
+      studioAccessStatus: nextStudioAccessStatus,
       listing,
     });
   } catch (err) {

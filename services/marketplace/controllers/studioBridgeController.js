@@ -1,8 +1,32 @@
+import fs from "fs";
+import fsp from "fs/promises";
+import path from "path";
+import mongoose from "mongoose";
 import {
   MarketplaceListing,
   MarketplaceProjectVersion,
   MarketplacePurchase,
 } from "../models/index.js";
+
+const BUNDLE_STORAGE_ROOT =
+  process.env.MARKETPLACE_BUNDLE_DIR ||
+  path.resolve(process.cwd(), "storage", "marketplace-bundles");
+
+function resolveLocalBundlePath(sourceBundleKey) {
+  const normalizedKey = String(sourceBundleKey || "").replace(/^\/+/, "");
+  const resolved = path.resolve(BUNDLE_STORAGE_ROOT, normalizedKey);
+  const rootWithSep = BUNDLE_STORAGE_ROOT.endsWith(path.sep)
+    ? BUNDLE_STORAGE_ROOT
+    : `${BUNDLE_STORAGE_ROOT}${path.sep}`;
+
+  if (resolved !== BUNDLE_STORAGE_ROOT && !resolved.startsWith(rootWithSep)) {
+    throw Object.assign(new Error("Invalid bundle storage path"), {
+      statusCode: 400,
+      code: "INVALID_BUNDLE_PATH",
+    });
+  }
+  return resolved;
+}
 
 function resolveUserId(user) {
   if (!user) return null;
@@ -14,6 +38,18 @@ function hasStudioUploadPermission(listing) {
   if (listing.status === "rejected" || listing.status === "archived") {
     return false;
   }
+  if (
+    listing.studioAccessStatus === "denied" ||
+    listing.studioAccessStatus === "revoked"
+  ) {
+    return false;
+  }
+  if (typeof listing.studioPermissionGranted === "boolean") {
+    return listing.studioPermissionGranted;
+  }
+  if (typeof listing.moderation?.studioPermissionGranted === "boolean") {
+    return listing.moderation.studioPermissionGranted;
+  }
   if (typeof listing.moderation?.studioUploadPermission === "boolean") {
     return listing.moderation.studioUploadPermission;
   }
@@ -23,7 +59,7 @@ function hasStudioUploadPermission(listing) {
 /**
  * Resolves either a listingId or purchaseId and verifies whether userId has
  * legitimate access to the listing's private source bundle.
- * Explicitly selects `+sourceBundleKey` only after authorization passes.
+ * Explicitly selects +sourceBundleKey only after authorization passes.
  */
 async function resolveAuthorizedBundle({ id, user }) {
   const userId = resolveUserId(user);
@@ -33,6 +69,15 @@ async function resolveAuthorizedBundle({ id, user }) {
       statusCode: 401,
       code: "UNAUTHORIZED",
       message: "Authentication required",
+    };
+  }
+
+  if (!mongoose.Types.ObjectId.isValid(String(id || ""))) {
+    return {
+      authorized: false,
+      statusCode: 400,
+      code: "INVALID_ID",
+      message: "Invalid listing or purchase ID",
     };
   }
 
@@ -65,8 +110,11 @@ async function resolveAuthorizedBundle({ id, user }) {
 
   const isOwner = String(listing.sellerId) === String(userId);
   const isAdmin = String(user.role || "").toLowerCase() === "admin";
-  const isBuyer = Boolean(purchase && String(purchase.buyerId) === String(userId));
-  const isFreeApproved = listing.pricingType === "free" && listing.status === "approved";
+  const isBuyer = Boolean(
+    purchase && String(purchase.buyerId) === String(userId)
+  );
+  const isFreeApproved =
+    listing.pricingType === "free" && listing.status === "approved";
   const studioPermitted = hasStudioUploadPermission(listing);
 
   if (!isOwner && !isAdmin && !isBuyer && !isFreeApproved) {
@@ -89,7 +137,9 @@ async function resolveAuthorizedBundle({ id, user }) {
   }
 
   const versionQuery = listing.activeVersionId
-    ? MarketplaceProjectVersion.findById(listing.activeVersionId).select("+sourceBundleKey")
+    ? MarketplaceProjectVersion.findById(listing.activeVersionId).select(
+        "+sourceBundleKey"
+      )
     : MarketplaceProjectVersion.findOne({ listingId: listing._id })
         .sort({ createdAt: -1 })
         .select("+sourceBundleKey");
@@ -111,6 +161,7 @@ async function resolveAuthorizedBundle({ id, user }) {
     listing,
     purchase,
     version,
+    studioPermitted,
     licenceType: purchase?.licenceType || listing.licenceType,
     licenceKey: purchase?.licenceKey || null,
   };
@@ -119,15 +170,20 @@ async function resolveAuthorizedBundle({ id, user }) {
 /**
  * Generates a short-lived signed download URL via your object storage adapter.
  */
-async function createSignedBundleDownloadUrl({ sourceBundleKey, expiresInSeconds = 90 }) {
-  if (typeof globalThis.marketplaceStorage?.getPrivateBundleDownloadUrl === "function") {
+async function createSignedBundleDownloadUrl({
+  sourceBundleKey,
+  expiresInSeconds = 90,
+}) {
+  if (
+    typeof globalThis.marketplaceStorage?.getPrivateBundleDownloadUrl ===
+    "function"
+  ) {
     return globalThis.marketplaceStorage.getPrivateBundleDownloadUrl({
       key: sourceBundleKey,
       expiresInSeconds,
     });
   }
 
-  // Fallback internal endpoint if a custom signed-URL provider isn't attached yet
   return {
     url: null,
     expiresInSeconds,
@@ -141,8 +197,10 @@ async function createSignedBundleDownloadUrl({ sourceBundleKey, expiresInSeconds
 async function importBundleIntoProjectService({
   userId,
   cookieHeader,
+  authHeader,
   listing,
   version,
+  studioPermitted,
   licenceType,
   licenceKey,
   signedDownload,
@@ -155,38 +213,49 @@ async function importBundleIntoProjectService({
     });
   }
 
-  const res = await fetch(`${projectUrl.replace(/\/$/, "")}/api/projects/import-marketplace`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-      "x-user-id": String(userId),
-    },
-    body: JSON.stringify({
-      ownerId: String(userId),
-      projectName: listing.title,
-      framework: listing.detectedFramework,
-      techStack: listing.techStack,
-      sourceBundleUrl: signedDownload?.url || null,
-      sourceBundleKey: signedDownload?.url ? undefined : version.sourceBundleKey,
-      sha256: version.sha256,
-      version: version.version,
-      marketplaceMetadata: {
-        listingId: String(listing._id),
-        listingSlug: listing.slug,
-        versionId: String(version._id),
-        licenceType,
-        licenceKey,
-        studioUploadPermission: hasStudioUploadPermission(listing),
-        importedAt: new Date().toISOString(),
+  const res = await fetch(
+    `${projectUrl.replace(/\/$/, "")}/api/projects/import-marketplace`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        ...(authHeader ? { Authorization: authHeader } : {}),
+        "x-user-id": String(userId),
       },
-    }),
-  });
+      body: JSON.stringify({
+        ownerId: String(userId),
+        projectName: listing.title,
+        framework: listing.detectedFramework,
+        techStack: listing.techStack,
+        builtWith: listing.builtWith || [],
+        setupCommands: listing.setupCommands || [],
+        sourceBundleUrl: signedDownload?.url || null,
+        sourceBundleKey: signedDownload?.url ? undefined : version.sourceBundleKey,
+        sha256: version.sha256,
+        version: version.version,
+        marketplaceMetadata: {
+          listingId: String(listing._id),
+          listingSlug: listing.slug,
+          versionId: String(version._id),
+          licenceType,
+          licenceKey,
+          studioPermissionGranted: studioPermitted,
+          studioUploadPermission: studioPermitted,
+          importedAt: new Date().toISOString(),
+        },
+      }),
+    }
+  );
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data?.success === false) {
     throw Object.assign(
-      new Error(data?.error?.message || data?.message || "Failed to import project into Studio"),
+      new Error(
+        data?.error?.message ||
+          data?.message ||
+          "Failed to import project into Studio"
+      ),
       {
         statusCode: res.status >= 400 && res.status < 500 ? res.status : 502,
         code: data?.error?.code || "STUDIO_IMPORT_FAILED",
@@ -230,28 +299,45 @@ export async function getAuthorizedSourceDownload(req, res, next) {
       });
     }
 
-    const signed = await createSignedBundleDownloadUrl({
-      sourceBundleKey: access.version.sourceBundleKey,
-      expiresInSeconds: 90,
-    });
+    const localFilePath = resolveLocalBundlePath(access.version.sourceBundleKey);
 
-    return res.json({
-      success: true,
-      downloadUrl: signed.url,
-      expiresInSeconds: signed.expiresInSeconds,
-      project: {
-        listingId: access.listing._id,
-        title: access.listing.title,
-        slug: access.listing.slug,
-        version: access.version.version,
-        fileSizeBytes: access.version.fileSizeBytes,
-        sha256: access.version.sha256,
-      },
-      licence: {
-        licenceType: access.licenceType,
-        licenceKey: access.licenceKey,
-      },
+    try {
+      await fsp.access(localFilePath, fs.constants.R_OK);
+    } catch {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: "BUNDLE_FILE_MISSING",
+          message:
+            "Bundle archive file is not present on storage. Re-publish a listing to generate the bundle file.",
+        },
+      });
+    }
+
+    const safeSlug = String(
+      access.listing.slug || access.listing._id || "bundle"
+    ).replace(/[^a-zA-Z0-9_-]/g, "-");
+    const verTag = String(access.version.version || "1.0.0").replace(
+      /[^a-zA-Z0-9._-]/g,
+      "-"
+    );
+    const fileName = `${safeSlug}-v${verTag}.zip`;
+
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    if (access.licenceKey) {
+      res.setHeader("X-Licence-Key", access.licenceKey);
+    }
+
+    const stream = fs.createReadStream(localFilePath);
+    stream.on("error", (streamErr) => {
+      if (!res.headersSent) {
+        next(streamErr);
+      } else {
+        res.destroy(streamErr);
+      }
     });
+    return stream.pipe(res);
   } catch (err) {
     return next(err);
   }
@@ -280,8 +366,10 @@ export async function openProjectInStudio(req, res, next) {
     const imported = await importBundleIntoProjectService({
       userId: access.userId,
       cookieHeader: req.header("cookie") || "",
+      authHeader: req.header("authorization") || "",
       listing: access.listing,
       version: access.version,
+      studioPermitted: access.studioPermitted,
       licenceType: access.licenceType,
       licenceKey: access.licenceKey,
       signedDownload: signed,
@@ -289,6 +377,7 @@ export async function openProjectInStudio(req, res, next) {
 
     return res.status(201).json({
       success: true,
+      projectId: imported.studioProjectId,
       studioProjectId: imported.studioProjectId,
       redirectUrl: imported.redirectUrl,
       licence: {

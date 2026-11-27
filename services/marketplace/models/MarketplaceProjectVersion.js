@@ -2,6 +2,15 @@ import mongoose from "mongoose";
 
 const { Schema } = mongoose;
 
+const ArchiveManifestSchema = new Schema(
+  {
+    fileCount: { type: Number, default: 0, min: 0 },
+    files: [{ type: String, trim: true, maxlength: 500 }],
+    flaggedFiles: [{ type: String, trim: true, maxlength: 500 }],
+  },
+  { _id: false }
+);
+
 const SecurityScanSchema = new Schema(
   {
     passed: { type: Boolean, default: false },
@@ -64,6 +73,10 @@ const MarketplaceProjectVersionSchema = new Schema(
       maxlength: 80,
     },
     detectedStack: [{ type: String, trim: true, maxlength: 50 }],
+    archiveManifest: {
+      type: ArchiveManifestSchema,
+      default: () => ({ fileCount: 0, files: [], flaggedFiles: [] }),
+    },
     securityScan: {
       type: SecurityScanSchema,
       default: () => ({ passed: false, warnings: [], scannedAt: new Date() }),

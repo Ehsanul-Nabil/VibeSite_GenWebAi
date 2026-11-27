@@ -8,6 +8,9 @@ import {
   CheckCircle2,
   Sparkles,
   Wrench,
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { useMarketplace } from "../../context/MarketplaceContext";
 
@@ -51,6 +54,13 @@ function formatApiError(err) {
   );
 }
 
+function splitCommaOrLine(input) {
+  return String(input || "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export default function PublishListingPage() {
   const navigate = useNavigate();
   const { inspectLocalArchive, publishFromLocal, publishFromStudio } =
@@ -60,15 +70,20 @@ export default function PublishListingPage() {
   const [title, setTitle] = useState("");
   const [shortSummary, setShortSummary] = useState("");
   const [description, setDescription] = useState("");
-  const [category, setCategory] = useState("fullstack");
+  const [category, setCategory] = useState("saas");
   const [pricingType, setPricingType] = useState("free");
   const [price, setPrice] = useState("0");
   const [tags, setTags] = useState("");
+  const [builtWithInput, setBuiltWithInput] = useState("");
+  const [setupCommandsInput, setSetupCommandsInput] = useState("");
+  const [thumbnailUrl, setThumbnailUrl] = useState("");
   const [studioProjectId, setStudioProjectId] = useState("");
   const [zipFile, setZipFile] = useState(null);
 
   const [inspection, setInspection] = useState(null);
   const [aiReview, setAiReview] = useState(null);
+  const [fullReportText, setFullReportText] = useState("");
+  const [showFullReport, setShowFullReport] = useState(false);
   const [aiFixes, setAiFixes] = useState([]);
   const [submitting, setSubmitting] = useState(false);
   const [message, setMessage] = useState(null);
@@ -94,7 +109,10 @@ export default function PublishListingPage() {
     if (trimmedDesc.length < 10 || trimmedDesc.length > 20000) {
       return `Description must be between 10 and 20,000 characters (currently ${trimmedDesc.length}).`;
     }
-    if (pricingType === "paid" && (Number.isNaN(Number(price)) || Number(price) < 0)) {
+    if (
+      pricingType === "paid" &&
+      (Number.isNaN(Number(price)) || Number(price) < 0)
+    ) {
       return "Price must be a valid non-negative number.";
     }
     if (parsedTags.length > 25) {
@@ -113,6 +131,8 @@ export default function PublishListingPage() {
     setAiFixes([]);
     setMessage(null);
     setAiReview(null);
+    setFullReportText("");
+    setShowFullReport(false);
     try {
       const res = await inspectLocalArchive(zipFile);
       setInspection(res);
@@ -127,6 +147,12 @@ export default function PublishListingPage() {
         if (!description && ai.description) setDescription(ai.description);
         if (!tags && Array.isArray(ai.tags)) setTags(ai.tags.join(", "));
         if (!tags && Array.isArray(ai.techStack)) setTags(ai.techStack.join(", "));
+        if (!builtWithInput && Array.isArray(ai.builtWith)) {
+          setBuiltWithInput(ai.builtWith.join(", "));
+        }
+        if (!setupCommandsInput && Array.isArray(ai.setupCommands)) {
+          setSetupCommandsInput(ai.setupCommands.join("\n"));
+        }
       }
       setMessage("Archive inspected successfully.");
     } catch (err) {
@@ -144,6 +170,8 @@ export default function PublishListingPage() {
     setAiFixes([]);
     setMessage(null);
     setAiReview(null);
+    setFullReportText("");
+    setShowFullReport(false);
 
     const parsedTags = tags
       .split(",")
@@ -157,6 +185,11 @@ export default function PublishListingPage() {
       return;
     }
 
+    const numericPrice = pricingType === "free" ? 0 : Number(price || 0);
+    const parsedBuiltWith = splitCommaOrLine(builtWithInput);
+    const parsedSetupCommands = splitCommaOrLine(setupCommandsInput);
+    const cleanThumbnail = thumbnailUrl.trim();
+
     try {
       let response;
       if (mode === "local") {
@@ -167,8 +200,18 @@ export default function PublishListingPage() {
         fd.append("description", description.trim());
         fd.append("category", category);
         fd.append("pricingType", pricingType);
-        fd.append("price", pricingType === "free" ? "0" : String(price || 0));
+        fd.append("price", String(numericPrice));
+        fd.append("priceAmount", String(numericPrice));
         fd.append("tags", JSON.stringify(parsedTags));
+        if (parsedBuiltWith.length > 0) {
+          fd.append("builtWith", JSON.stringify(parsedBuiltWith));
+        }
+        if (parsedSetupCommands.length > 0) {
+          fd.append("setupCommands", JSON.stringify(parsedSetupCommands));
+        }
+        if (cleanThumbnail) {
+          fd.append("thumbnailUrl", cleanThumbnail);
+        }
 
         response = await publishFromLocal(fd);
       } else {
@@ -179,13 +222,31 @@ export default function PublishListingPage() {
           description: description.trim(),
           category,
           pricingType,
-          price: pricingType === "free" ? 0 : Number(price || 0),
+          price: numericPrice,
+          priceAmount: numericPrice,
           tags: parsedTags,
+          ...(parsedBuiltWith.length > 0 ? { builtWith: parsedBuiltWith } : {}),
+          ...(parsedSetupCommands.length > 0
+            ? { setupCommands: parsedSetupCommands }
+            : {}),
+          ...(cleanThumbnail ? { thumbnailUrl: cleanThumbnail } : {}),
         });
       }
 
-      const review = response?.aiReview || response?.data?.aiReview || null;
+      const review =
+        response?.aiReview ||
+        response?.data?.aiReview ||
+        response?.listing?.moderation?.aiReview ||
+        null;
+      const report =
+        typeof response?.aiReview?.report === "string"
+          ? response.aiReview.report
+          : typeof response?.listing?.moderation?.fullReport === "string"
+          ? response.listing.moderation.fullReport
+          : "";
+
       setAiReview(review);
+      setFullReportText(report);
 
       setMessage(
         "AI review completed with suggestions & metrics! Sent for Admin review to grant VibeSite Studio permission. Redirecting..."
@@ -201,6 +262,16 @@ export default function PublishListingPage() {
 
   const suggestions = Array.isArray(aiReview?.suggestions || aiReview?.fixes)
     ? aiReview.suggestions || aiReview.fixes
+    : [];
+
+  const requiredCorrections = Array.isArray(aiReview?.requiredCorrections)
+    ? aiReview.requiredCorrections
+    : [];
+
+  const prioritizedRecommendations = Array.isArray(
+    aiReview?.prioritizedRecommendations
+  )
+    ? aiReview.prioritizedRecommendations
     : [];
 
   const accuracyScore =
@@ -285,14 +356,19 @@ export default function PublishListingPage() {
                     <div>
                       Detected Framework:{" "}
                       <strong className="text-indigo-300">
-                        {inspection.detectedFramework || inspection.framework || "Unknown"}
+                        {inspection.detectedFramework ||
+                          inspection.framework ||
+                          "Unknown"}
                       </strong>
                     </div>
-                    {(inspection.warnings || inspection.findings || []).length > 0 && (
+                    {(inspection.warnings || inspection.findings || []).length >
+                      0 && (
                       <div className="text-amber-300 flex items-center gap-1.5 pt-1">
                         <ShieldAlert className="w-4 h-4 shrink-0" />
                         <span>
-                          {(inspection.warnings || inspection.findings).join(" • ")}
+                          {(inspection.warnings || inspection.findings).join(
+                            " • "
+                          )}
                         </span>
                       </div>
                     )}
@@ -375,10 +451,13 @@ export default function PublishListingPage() {
                   onChange={(e) => setCategory(e.target.value)}
                   className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm"
                 >
-                  <option value="fullstack" className="bg-[#0b0b0f]">Full-Stack</option>
-                  <option value="frontend" className="bg-[#0b0b0f]">Frontend</option>
-                  <option value="backend" className="bg-[#0b0b0f]">Backend / API</option>
-                  <option value="landing" className="bg-[#0b0b0f]">Landing Page</option>
+                  <option value="saas" className="bg-[#0b0b0f]">SaaS</option>
+                  <option value="dashboards" className="bg-[#0b0b0f]">Dashboards</option>
+                  <option value="ecommerce" className="bg-[#0b0b0f]">E-Commerce</option>
+                  <option value="websites" className="bg-[#0b0b0f]">Websites</option>
+                  <option value="mern" className="bg-[#0b0b0f]">MERN</option>
+                  <option value="nextjs" className="bg-[#0b0b0f]">Next.js</option>
+                  <option value="other" className="bg-[#0b0b0f]">Other</option>
                 </select>
               </div>
 
@@ -410,17 +489,60 @@ export default function PublishListingPage() {
               </div>
             </div>
 
-            <div>
-              <label className="block text-sm font-medium mb-1">
-                Tags (comma-separated)
-              </label>
-              <input
-                type="text"
-                value={tags}
-                onChange={(e) => setTags(e.target.value)}
-                placeholder="react, vite, express, mongodb, tailwind"
-                className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-indigo-500"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-medium mb-1">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  type="text"
+                  value={tags}
+                  onChange={(e) => setTags(e.target.value)}
+                  placeholder="react, vite, express, mongodb, tailwind"
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium mb-1">
+                  Built With (optional, comma-separated)
+                </label>
+                <input
+                  type="text"
+                  value={builtWithInput}
+                  onChange={(e) => setBuiltWithInput(e.target.value)}
+                  placeholder="React, Tailwind CSS, Stripe, MongoDB"
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-medium mb-1">
+                  Setup Commands (optional, one per line)
+                </label>
+                <textarea
+                  rows={2}
+                  value={setupCommandsInput}
+                  onChange={(e) => setSetupCommandsInput(e.target.value)}
+                  placeholder={"npm install\nnpm run dev"}
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-xs font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium mb-1">
+                  Preview Thumbnail URL (optional)
+                </label>
+                <input
+                  type="url"
+                  value={thumbnailUrl}
+                  onChange={(e) => setThumbnailUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm focus:outline-none focus:border-indigo-500"
+                />
+              </div>
             </div>
 
             {errMsg && (
@@ -456,11 +578,18 @@ export default function PublishListingPage() {
                     <Sparkles className="w-4 h-4 shrink-0" />
                     <span>AI Review Summary (Awaiting Admin Studio Permission)</span>
                   </div>
-                  {aiReview.status && (
-                    <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-white/80 capitalize">
-                      Status: {String(aiReview.status).replace(/_/g, " ")}
-                    </span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {aiReview.moderationDecision && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs bg-indigo-500/20 text-indigo-100 font-medium">
+                        {aiReview.moderationDecision}
+                      </span>
+                    )}
+                    {aiReview.status && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs bg-white/10 text-white/80 capitalize">
+                        Status: {String(aiReview.status).replace(/_/g, " ")}
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {(accuracyScore !== null ||
@@ -481,10 +610,9 @@ export default function PublishListingPage() {
                       <span className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 capitalize">
                         Admin Signal:{" "}
                         <strong>
-                          {String(aiReview.studioPermissionRecommendation).replace(
-                            /_/g,
-                            " "
-                          )}
+                          {String(
+                            aiReview.studioPermissionRecommendation
+                          ).replace(/_/g, " ")}
                         </strong>
                       </span>
                     )}
@@ -493,6 +621,20 @@ export default function PublishListingPage() {
 
                 {aiReview.feedback && (
                   <p className="text-white/80 text-xs">{aiReview.feedback}</p>
+                )}
+
+                {requiredCorrections.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs space-y-1">
+                    <div className="font-semibold text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Required Corrections:</span>
+                    </div>
+                    <ul className="list-disc pl-5 space-y-1 text-amber-100/90">
+                      {requiredCorrections.map((reqItem, idx) => (
+                        <li key={idx}>{reqItem}</li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
 
                 {suggestions.length > 0 && (
@@ -507,6 +649,66 @@ export default function PublishListingPage() {
                     </ul>
                   </div>
                 )}
+
+                {prioritizedRecommendations.length > 0 && (
+                  <div className="pt-1 space-y-1.5 text-xs">
+                    <div className="font-medium text-indigo-200">
+                      Prioritized Recommendations:
+                    </div>
+                    <div className="space-y-1.5">
+                      {prioritizedRecommendations.map((rec, idx) => (
+                        <div
+                          key={idx}
+                          className="p-2.5 rounded-lg bg-black/30 border border-white/10 space-y-0.5"
+                        >
+                          <div className="font-semibold text-white">
+                            {rec.title}{" "}
+                            <span className="font-normal text-indigo-200">
+                              [{rec.priority || rec.severity || "Medium"} •{" "}
+                              {rec.category || "General"} •{" "}
+                              {rec.complexity || "Medium"}]
+                            </span>
+                          </div>
+                          {rec.explanation && (
+                            <p className="text-white/75">{rec.explanation}</p>
+                          )}
+                          {rec.solution && (
+                            <p className="text-emerald-200/90">
+                              Fix: {rec.solution}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {fullReportText && (
+                  <div className="pt-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setShowFullReport((prev) => !prev)}
+                      className="inline-flex items-center gap-1 text-indigo-200 hover:text-white font-medium cursor-pointer"
+                    >
+                      {showFullReport ? (
+                        <>
+                          <ChevronUp className="w-3.5 h-3.5" /> Hide Full Review
+                          Report
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="w-3.5 h-3.5" /> View Full
+                          Review Report
+                        </>
+                      )}
+                    </button>
+                    {showFullReport && (
+                      <pre className="mt-2 p-3 rounded-lg bg-black/50 border border-white/10 text-white/80 whitespace-pre-wrap font-sans overflow-x-auto max-h-80 overflow-y-auto">
+                        {fullReportText}
+                      </pre>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -515,7 +717,9 @@ export default function PublishListingPage() {
               disabled={submitting}
               className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold cursor-pointer"
             >
-              {submitting ? "Publishing & Running AI Review..." : "Publish Listing"}
+              {submitting
+                ? "Publishing & Running AI Review..."
+                : "Publish Listing"}
             </button>
           </form>
         </div>

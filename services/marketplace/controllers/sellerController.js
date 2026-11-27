@@ -1,5 +1,7 @@
 import crypto from "crypto";
+import fs from "fs/promises";
 import path from "path";
+import mongoose from "mongoose";
 import yauzl from "yauzl";
 import { z } from "zod";
 import {
@@ -11,6 +13,9 @@ import { evaluateListingWithAi } from "../utils/aiReviewer.js";
 
 const MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
 const IGNORED_SEGMENTS = ["node_modules", ".git", ".next", "dist", "build", ".turbo"];
+const BUNDLE_STORAGE_ROOT =
+  process.env.MARKETPLACE_BUNDLE_DIR ||
+  path.resolve(process.cwd(), "storage", "marketplace-bundles");
 
 const updateListingSchema = z.object({
   title: z.string().trim().min(3).max(140).optional(),
@@ -18,10 +23,12 @@ const updateListingSchema = z.object({
   description: z.string().trim().min(10).max(20000).optional(),
   readmeMd: z.string().max(50000).optional(),
   setupInstructionsMd: z.string().max(20000).optional(),
+  setupCommands: z.array(z.string().trim().min(1)).max(30).optional(),
   category: z
     .enum(["websites", "saas", "dashboards", "ecommerce", "mern", "nextjs", "other"])
     .optional(),
   techStack: z.array(z.string().trim().min(1)).max(25).optional(),
+  builtWith: z.array(z.string().trim().min(1)).max(25).optional(),
   features: z.array(z.string().trim().min(1)).max(50).optional(),
   requirements: z.array(z.string().trim().min(1)).max(30).optional(),
   pricingType: z.enum(["free", "paid"]).optional(),
@@ -60,19 +67,60 @@ function resolveUserId(user) {
 function isOwnerOrAdmin(listing, req) {
   const userId = resolveUserId(req.user);
   const role = String(req.user?.role || "").toLowerCase();
-  return Boolean(userId && (String(listing.sellerId) === String(userId) || role === "admin"));
+  return Boolean(
+    userId && (String(listing.sellerId) === String(userId) || role === "admin")
+  );
+}
+
+function resolveUploadedFileBuffer(req) {
+  if (req.file?.buffer) return req.file.buffer;
+  const files = req.files;
+  if (!files) return null;
+  if (Array.isArray(files)) {
+    const match =
+      files.find((f) => f.fieldname === "bundle" || f.fieldname === "archive") ||
+      files[0];
+    return match?.buffer || null;
+  }
+  const candidate =
+    files.bundle?.[0] || files.archive?.[0] || files.file?.[0] || null;
+  return candidate?.buffer || null;
 }
 
 function safeRelativePath(rawName) {
   if (!rawName || typeof rawName !== "string") return null;
-  if (rawName.startsWith("/") || rawName.startsWith("\\") || /^[a-zA-Z]:/.test(rawName)) {
+  if (
+    rawName.startsWith("/") ||
+    rawName.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(rawName)
+  ) {
     return null;
   }
   const normalized = path.posix.normalize(rawName.replace(/\\/g, "/"));
-  if (normalized === "." || normalized.startsWith("..") || normalized.includes("/../")) {
+  if (
+    normalized === "." ||
+    normalized.startsWith("..") ||
+    normalized.includes("/../")
+  ) {
     return null;
   }
   return normalized;
+}
+
+function resolveLocalBundlePath(sourceBundleKey) {
+  const normalizedKey = String(sourceBundleKey || "").replace(/^\/+/, "");
+  const resolved = path.resolve(BUNDLE_STORAGE_ROOT, normalizedKey);
+  const rootWithSep = BUNDLE_STORAGE_ROOT.endsWith(path.sep)
+    ? BUNDLE_STORAGE_ROOT
+    : `${BUNDLE_STORAGE_ROOT}${path.sep}`;
+
+  if (resolved !== BUNDLE_STORAGE_ROOT && !resolved.startsWith(rootWithSep)) {
+    throw Object.assign(new Error("Invalid bundle storage path"), {
+      statusCode: 400,
+      code: "INVALID_BUNDLE_PATH",
+    });
+  }
+  return resolved;
 }
 
 function scanZipForVersion(buffer) {
@@ -80,7 +128,9 @@ function scanZipForVersion(buffer) {
     yauzl.fromBuffer(buffer, { lazyEntries: true }, (err, zipfile) => {
       if (err) {
         return reject(
-          Object.assign(new Error("Invalid or corrupted ZIP archive"), { statusCode: 400 })
+          Object.assign(new Error("Invalid or corrupted ZIP archive"), {
+            statusCode: 400,
+          })
         );
       }
 
@@ -95,9 +145,10 @@ function scanZipForVersion(buffer) {
         if (unixMode === 0o120000) {
           zipfile.close();
           return reject(
-            Object.assign(new Error("Symbolic links are not permitted in archives"), {
-              statusCode: 400,
-            })
+            Object.assign(
+              new Error("Symbolic links are not permitted in archives"),
+              { statusCode: 400 }
+            )
           );
         }
 
@@ -105,9 +156,10 @@ function scanZipForVersion(buffer) {
         if (!safePath) {
           zipfile.close();
           return reject(
-            Object.assign(new Error(`Unsafe path in archive: ${entry.fileName}`), {
-              statusCode: 400,
-            })
+            Object.assign(
+              new Error(`Unsafe path in archive: ${entry.fileName}`),
+              { statusCode: 400 }
+            )
           );
         }
 
@@ -125,9 +177,10 @@ function scanZipForVersion(buffer) {
         if (uncompressedSize > MAX_UNCOMPRESSED_BYTES) {
           zipfile.close();
           return reject(
-            Object.assign(new Error("Archive exceeds uncompressed size limit"), {
-              statusCode: 413,
-            })
+            Object.assign(
+              new Error("Archive exceeds uncompressed size limit"),
+              { statusCode: 413 }
+            )
           );
         }
 
@@ -141,19 +194,29 @@ function scanZipForVersion(buffer) {
   });
 }
 
-async function exportFromLinkedStudioProject(studioProjectId, userId, cookieHeader) {
+async function exportFromLinkedStudioProject(
+  studioProjectId,
+  userId,
+  cookieHeader,
+  authHeader
+) {
   const projectUrl = process.env.PROJECT_SERVICE_URL;
   if (!projectUrl || typeof fetch !== "function") {
-    throw Object.assign(new Error("PROJECT_SERVICE_URL is not configured"), { statusCode: 503 });
+    throw Object.assign(new Error("PROJECT_SERVICE_URL is not configured"), {
+      statusCode: 503,
+    });
   }
 
   const res = await fetch(
-    `${projectUrl.replace(/\/$/, "")}/api/projects/${encodeURIComponent(studioProjectId)}/export-bundle`,
+    `${projectUrl.replace(/\/$/, "")}/api/projects/${encodeURIComponent(
+      studioProjectId
+    )}/export-bundle`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        ...(authHeader ? { Authorization: authHeader } : {}),
         "x-user-id": String(userId),
       },
       body: JSON.stringify({ userId }),
@@ -161,15 +224,24 @@ async function exportFromLinkedStudioProject(studioProjectId, userId, cookieHead
   );
 
   if (!res.ok) {
-    throw Object.assign(new Error("Failed to export linked Studio project bundle"), {
-      statusCode: res.status === 403 || res.status === 404 ? res.status : 502,
-    });
+    throw Object.assign(
+      new Error("Failed to export linked Studio project bundle"),
+      {
+        statusCode:
+          res.status === 403 || res.status === 404 ? res.status : 502,
+      }
+    );
   }
 
   return Buffer.from(await res.arrayBuffer());
 }
 
-async function persistBundleVersion({ sellerId, listingSlug, versionTag, buffer }) {
+async function persistBundleVersion({
+  sellerId,
+  listingSlug,
+  versionTag,
+  buffer,
+}) {
   const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
   const cleanTag = versionTag.replace(/[^a-zA-Z0-9._-]/g, "_");
   const sourceBundleKey = `private-bundles/${sellerId}/${listingSlug}/v${cleanTag}-${Date.now()}.zip`;
@@ -180,6 +252,10 @@ async function persistBundleVersion({ sellerId, listingSlug, versionTag, buffer 
       buffer,
       sha256,
     });
+  } else {
+    const diskPath = resolveLocalBundlePath(sourceBundleKey);
+    await fs.mkdir(path.dirname(diskPath), { recursive: true });
+    await fs.writeFile(diskPath, buffer);
   }
 
   return {
@@ -189,34 +265,74 @@ async function persistBundleVersion({ sellerId, listingSlug, versionTag, buffer 
   };
 }
 
-function buildUpdatedModeration(listing, aiReview, { resetStudioPermission = false } = {}) {
+function buildUpdatedModeration(
+  listing,
+  aiReview,
+  { resetStudioPermission = false } = {}
+) {
   const existing =
     listing.moderation && typeof listing.moderation.toObject === "function"
       ? listing.moderation.toObject()
       : listing.moderation || {};
-  const suggestions = Array.isArray(aiReview?.suggestions) ? aiReview.suggestions : [];
+  const suggestions = Array.isArray(aiReview?.suggestions)
+    ? aiReview.suggestions
+    : [];
   const suggestionText = suggestions.length
     ? ` Suggestions: ${suggestions.join("; ")}`
     : "";
+
+  const studioUploadPermission = resetStudioPermission
+    ? false
+    : typeof listing.studioPermissionGranted === "boolean"
+    ? listing.studioPermissionGranted
+    : Boolean(existing.studioUploadPermission);
+
+  const baseFeedback = `${aiReview?.feedback || ""}${suggestionText}`.trim();
 
   return {
     ...existing,
     reviewedBy: null,
     reviewedAt: new Date(),
-    studioUploadPermission: resetStudioPermission
-      ? false
-      : Boolean(existing.studioUploadPermission),
-    feedback: `${aiReview?.feedback || ""}${suggestionText}`.trim(),
+    studioUploadPermission,
+    feedback: baseFeedback,
+    fullReport:
+      typeof aiReview?.report === "string" && aiReview.report.trim().length > 0
+        ? aiReview.report.trim()
+        : baseFeedback || existing.fullReport || "",
     aiReview: {
-      accuracyScore: aiReview?.accuracyScore ?? existing.aiReview?.accuracyScore ?? 0,
-      correctionRate: aiReview?.correctionRate ?? existing.aiReview?.correctionRate ?? 0,
+      accuracyScore:
+        aiReview?.accuracyScore ?? existing.aiReview?.accuracyScore ?? 0,
+      correctionRate:
+        aiReview?.correctionRate ?? existing.aiReview?.correctionRate ?? 0,
       studioPermissionRecommendation:
         aiReview?.studioPermissionRecommendation || "changes_recommended",
+      moderationDecision:
+        aiReview?.moderationDecision ||
+        existing.aiReview?.moderationDecision ||
+        "Requires Corrections",
       suggestions,
       reasons: Array.isArray(aiReview?.reasons) ? aiReview.reasons : [],
+      requiredCorrections: Array.isArray(aiReview?.requiredCorrections)
+        ? aiReview.requiredCorrections
+        : [],
+      prioritizedRecommendations: Array.isArray(
+        aiReview?.prioritizedRecommendations
+      )
+        ? aiReview.prioritizedRecommendations
+        : [],
       model: aiReview?.model || existing.aiReview?.model || "",
     },
   };
+}
+
+function applyStudioPermissionReset(listing) {
+  listing.studioPermissionGranted = false;
+  if (
+    listing.studioAccessStatus === "granted" ||
+    listing.studioAccessStatus === "approved"
+  ) {
+    listing.studioAccessStatus = "pending";
+  }
 }
 
 // GET /seller/dashboard — Seller stats, status counts, filtered listings, and recent sales
@@ -236,14 +352,15 @@ export async function getSellerDashboard(req, res, next) {
     if (!allowedFilters.includes(statusFilter)) {
       return res.status(400).json({
         success: false,
-        error: { code: "INVALID_STATUS_FILTER", message: "Unsupported status filter" },
+        error: {
+          code: "INVALID_STATUS_FILTER",
+          message: "Unsupported status filter",
+        },
       });
     }
 
     const [allListings, completedPurchases] = await Promise.all([
-      MarketplaceListing.find({ sellerId })
-        .sort({ updatedAt: -1 })
-        .lean(),
+      MarketplaceListing.find({ sellerId }).sort({ updatedAt: -1 }).lean(),
       MarketplacePurchase.find({ sellerId, status: "completed" })
         .sort({ createdAt: -1 })
         .limit(50)
@@ -298,6 +415,13 @@ export async function getSellerDashboard(req, res, next) {
 // PATCH /seller/listings/:listingId — Edit listing details or resubmit for approval
 export async function updateSellerListing(req, res, next) {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.listingId)) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "INVALID_LISTING_ID", message: "Invalid listing ID" },
+      });
+    }
+
     const listing = await MarketplaceListing.findById(req.params.listingId);
     if (!listing) {
       return res.status(404).json({
@@ -332,8 +456,10 @@ export async function updateSellerListing(req, res, next) {
       "description",
       "readmeMd",
       "setupInstructionsMd",
+      "setupCommands",
       "category",
       "techStack",
+      "builtWith",
       "features",
       "requirements",
       "pricingType",
@@ -357,7 +483,6 @@ export async function updateSellerListing(req, res, next) {
 
     let resetStudioPermission = false;
 
-    // Handle explicit status transitions or resubmission after rejection/draft
     if (data.status) {
       if (data.status === "pending_approval") {
         listing.status = "pending_approval";
@@ -374,6 +499,10 @@ export async function updateSellerListing(req, res, next) {
     } else if (listing.status === "rejected" || listing.status === "approved") {
       listing.status = "draft";
       resetStudioPermission = true;
+    }
+
+    if (resetStudioPermission) {
+      applyStudioPermissionReset(listing);
     }
 
     const aiReview = await evaluateListingWithAi({
@@ -414,6 +543,13 @@ export async function updateSellerListing(req, res, next) {
 // GET /seller/listings/:listingId/versions — View version history (without sourceBundleKey)
 export async function getListingVersions(req, res, next) {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.listingId)) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "INVALID_LISTING_ID", message: "Invalid listing ID" },
+      });
+    }
+
     const listing = await MarketplaceListing.findById(req.params.listingId).lean();
     if (!listing) {
       return res.status(404).json({
@@ -429,7 +565,9 @@ export async function getListingVersions(req, res, next) {
       });
     }
 
-    const versions = await MarketplaceProjectVersion.find({ listingId: listing._id })
+    const versions = await MarketplaceProjectVersion.find({
+      listingId: listing._id,
+    })
       .sort({ createdAt: -1 })
       .lean();
 
@@ -446,6 +584,13 @@ export async function getListingVersions(req, res, next) {
 // POST /seller/listings/:listingId/versions — Publish a new project version
 export async function publishNewVersion(req, res, next) {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.listingId)) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "INVALID_LISTING_ID", message: "Invalid listing ID" },
+      });
+    }
+
     const listing = await MarketplaceListing.findById(req.params.listingId);
     if (!listing) {
       return res.status(404).json({
@@ -474,7 +619,7 @@ export async function publishNewVersion(req, res, next) {
     }
 
     const sellerId = String(listing.sellerId);
-    let buffer = req.file?.buffer || null;
+    let buffer = resolveUploadedFileBuffer(req);
     let warnings = [];
     let fileCount = 0;
 
@@ -482,16 +627,23 @@ export async function publishNewVersion(req, res, next) {
       const scan = await scanZipForVersion(buffer);
       warnings = scan.warnings;
       fileCount = scan.fileCount;
-    } else if (listing.publishMethod === "studio_project" && listing.sourceStudioProjectId) {
+    } else if (
+      listing.publishMethod === "studio_project" &&
+      listing.sourceStudioProjectId
+    ) {
       buffer = await exportFromLinkedStudioProject(
         listing.sourceStudioProjectId,
         resolveUserId(req.user),
-        req.header("cookie") || ""
+        req.header("cookie") || "",
+        req.header("authorization") || ""
       );
       if (!buffer || buffer.length === 0) {
         return res.status(400).json({
           success: false,
-          error: { code: "EMPTY_BUNDLE", message: "Exported Studio bundle is empty" },
+          error: {
+            code: "EMPTY_BUNDLE",
+            message: "Exported Studio bundle is empty",
+          },
         });
       }
       const scan = await scanZipForVersion(buffer);
@@ -533,7 +685,9 @@ export async function publishNewVersion(req, res, next) {
       submitForApproval: parsed.data.submitForApproval,
     });
 
-    const versionStatus = parsed.data.submitForApproval ? "pending_approval" : "draft";
+    const versionStatus = parsed.data.submitForApproval
+      ? "pending_approval"
+      : "draft";
 
     const createdVersion = await MarketplaceProjectVersion.create({
       listingId: listing._id,
@@ -556,13 +710,16 @@ export async function publishNewVersion(req, res, next) {
     listing.activeVersionId = createdVersion._id;
     if (parsed.data.submitForApproval) {
       listing.status = "pending_approval";
+      applyStudioPermissionReset(listing);
       listing.moderation = buildUpdatedModeration(listing, aiReview, {
         resetStudioPermission: true,
       });
     }
     await listing.save();
 
-    const safeVersion = await MarketplaceProjectVersion.findById(createdVersion._id).lean();
+    const safeVersion = await MarketplaceProjectVersion.findById(
+      createdVersion._id
+    ).lean();
 
     return res.status(201).json({
       success: true,

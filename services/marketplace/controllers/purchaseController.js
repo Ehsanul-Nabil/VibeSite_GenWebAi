@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import mongoose from "mongoose";
 import { z } from "zod";
 import {
   MarketplaceListing,
@@ -8,8 +9,11 @@ import {
 
 const checkoutSchema = z.object({
   paymentTransactionId: z.string().trim().min(1).max(160).optional(),
-  paymentMethod: z.string().trim().max(60).optional().default("default"),
+  paymentMethod: z.string().trim().max(60).optional().default("card"),
   idempotencyKey: z.string().trim().min(1).max(160).optional(),
+  promoCode: z.string().trim().max(60).optional(),
+  cardLast4: z.string().trim().max(4).optional(),
+  billingName: z.string().trim().max(120).optional(),
 });
 
 const confirmPaymentSchema = z.object({
@@ -18,7 +22,10 @@ const confirmPaymentSchema = z.object({
   paymentTransactionId: z.string().trim().min(1).max(160),
   amountPaid: z.coerce.number().min(0).optional(),
   currency: z.string().trim().min(1).max(10).optional().default("USD"),
-  status: z.enum(["completed", "paid", "succeeded", "refunded"]).optional().default("completed"),
+  status: z
+    .enum(["completed", "paid", "succeeded", "refunded"])
+    .optional()
+    .default("completed"),
 });
 
 const reviewSchema = z.object({
@@ -31,10 +38,23 @@ function resolveUserId(user) {
   return user.id || user.userId || user._id || user.sub || null;
 }
 
+function buildListingLookupQuery(idOrSlug) {
+  const value = String(idOrSlug || "").trim();
+  if (!value) return null;
+  if (mongoose.Types.ObjectId.isValid(value)) {
+    return { $or: [{ _id: value }, { slug: value }] };
+  }
+  return { slug: value };
+}
+
 function generateLicenceKey() {
   const partA = crypto.randomBytes(4).toString("hex").toUpperCase();
   const partB = crypto.randomBytes(4).toString("hex").toUpperCase();
   return `VSLIC-${partA}-${partB}`;
+}
+
+function generateTransactionId(prefix = "mp_txn") {
+  return `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
 }
 
 function calculateSellerNet(amountPaid) {
@@ -42,97 +62,12 @@ function calculateSellerNet(amountPaid) {
   if (numericAmount <= 0) return 0;
 
   const feeBpsRaw = Number(process.env.PLATFORM_FEE_BPS);
-  const feeBps = Number.isFinite(feeBpsRaw) && feeBpsRaw >= 0 && feeBpsRaw <= 10000 ? feeBpsRaw : 1000;
+  const feeBps =
+    Number.isFinite(feeBpsRaw) && feeBpsRaw >= 0 && feeBpsRaw <= 10000
+      ? feeBpsRaw
+      : 1000;
   const platformFee = (numericAmount * feeBps) / 10000;
   return Math.max(0, Number((numericAmount - platformFee).toFixed(2)));
-}
-
-/**
- * Calls your existing payment service to charge/authorize a paid marketplace order.
- * Supports pluggable adapter or internal HTTP call to PAYMENT_SERVICE_URL.
- */
-async function chargeViaPaymentService({
-  listing,
-  buyerId,
-  buyerEmail,
-  paymentMethod,
-  idempotencyKey,
-  cookieHeader,
-}) {
-  if (typeof globalThis.marketplacePaymentClient?.charge === "function") {
-    return globalThis.marketplacePaymentClient.charge({
-      listing,
-      buyerId,
-      buyerEmail,
-      paymentMethod,
-      idempotencyKey,
-    });
-  }
-
-  const paymentUrl = process.env.PAYMENT_SERVICE_URL;
-  if (!paymentUrl || typeof fetch !== "function") {
-    throw Object.assign(
-      new Error("PAYMENT_SERVICE_URL is not configured for paid marketplace checkout"),
-      { statusCode: 503, code: "PAYMENT_SERVICE_UNAVAILABLE" }
-    );
-  }
-
-  const res = await fetch(`${paymentUrl.replace(/\/$/, "")}/api/payments/charge`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-      "x-user-id": String(buyerId),
-      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
-    },
-    body: JSON.stringify({
-      userId: String(buyerId),
-      email: buyerEmail || undefined,
-      amount: listing.priceAmount,
-      currency: listing.currency || "USD",
-      paymentMethod,
-      idempotencyKey,
-      referenceType: "marketplace_listing",
-      referenceId: String(listing._id),
-      metadata: {
-        listingId: String(listing._id),
-        listingSlug: listing.slug,
-        sellerId: String(listing.sellerId),
-        licenceType: listing.licenceType,
-      },
-    }),
-  });
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data?.success === false) {
-    throw Object.assign(
-      new Error(data?.error?.message || data?.message || "Payment authorization failed"),
-      {
-        statusCode: res.status >= 400 && res.status < 500 ? res.status : 502,
-        code: data?.error?.code || "PAYMENT_FAILED",
-      }
-    );
-  }
-
-  const transactionId =
-    data?.transactionId ||
-    data?.paymentTransactionId ||
-    data?.data?.transactionId ||
-    data?.data?.id ||
-    data?.id;
-
-  if (!transactionId) {
-    throw Object.assign(
-      new Error("Payment service did not return a transaction identifier"),
-      { statusCode: 502, code: "INVALID_PAYMENT_RESPONSE" }
-    );
-  }
-
-  return {
-    paymentTransactionId: String(transactionId),
-    amountPaid: Number(data?.amountPaid ?? data?.amount ?? listing.priceAmount),
-    currency: String(data?.currency || listing.currency || "USD").toUpperCase(),
-  };
 }
 
 /**
@@ -144,9 +79,12 @@ async function recordPurchaseIdempotently({
   paymentTransactionId,
   amountPaid,
   currency,
+  paymentMethod,
+  licenceKey: providedLicenceKey,
 }) {
-  // 1. Check if this transaction or (listingId, buyerId) purchase already exists
-  const existingByTx = await MarketplacePurchase.findOne({ paymentTransactionId }).lean();
+  const existingByTx = await MarketplacePurchase.findOne({
+    paymentTransactionId,
+  }).lean();
   if (existingByTx) {
     return { purchase: existingByTx, alreadyExisted: true };
   }
@@ -161,7 +99,7 @@ async function recordPurchaseIdempotently({
   }
 
   const sellerNetEarning = calculateSellerNet(amountPaid);
-  const licenceKey = generateLicenceKey();
+  const licenceKey = providedLicenceKey || generateLicenceKey();
 
   try {
     const created = await MarketplacePurchase.create({
@@ -170,10 +108,11 @@ async function recordPurchaseIdempotently({
       buyerId,
       sellerId: listing.sellerId,
       paymentTransactionId,
+      paymentMethod: paymentMethod || (amountPaid <= 0 ? "free_claim" : "card"),
       amountPaid,
       sellerNetEarning,
       currency: currency || listing.currency || "USD",
-      licenceType: listing.licenceType,
+      licenceType: listing.licenceType || "standard",
       licenceKey,
       status: "completed",
     });
@@ -188,7 +127,6 @@ async function recordPurchaseIdempotently({
 
     return { purchase: created.toObject(), alreadyExisted: false };
   } catch (err) {
-    // Handle race condition on unique index (listingId + buyerId or paymentTransactionId)
     if (err?.code === 11000) {
       const raced =
         (await MarketplacePurchase.findOne({ paymentTransactionId }).lean()) ||
@@ -226,10 +164,20 @@ async function recalculateListingRating(listingId) {
   });
 }
 
-// POST /listings/:listingId/checkout — Claim free project or pay via existing payment service
+// POST /listings/:listingId/checkout — Claim free project or complete paid checkout inside marketplace
 export async function checkoutListing(req, res, next) {
   try {
     const buyerId = resolveUserId(req.user);
+    if (!buyerId) {
+      return res.status(401).json({
+        success: false,
+        error: {
+          code: "UNAUTHORIZED",
+          message: "Please sign in first to claim or purchase this project",
+        },
+      });
+    }
+
     const parsed = checkoutSchema.safeParse(req.body || {});
     if (!parsed.success) {
       return res.status(400).json({
@@ -242,18 +190,29 @@ export async function checkoutListing(req, res, next) {
       });
     }
 
-    const listing = await MarketplaceListing.findById(req.params.listingId).lean();
+    const rawIdOrSlug = req.params.listingId || req.params.id;
+    const lookupQuery = buildListingLookupQuery(rawIdOrSlug);
+    const listing = lookupQuery
+      ? await MarketplaceListing.findOne(lookupQuery).lean()
+      : null;
+
     if (!listing || listing.status !== "approved") {
       return res.status(404).json({
         success: false,
-        error: { code: "NOT_FOUND", message: "Approved marketplace project not found" },
+        error: {
+          code: "NOT_FOUND",
+          message: "Approved marketplace project not found",
+        },
       });
     }
 
     if (String(listing.sellerId) === String(buyerId)) {
       return res.status(400).json({
         success: false,
-        error: { code: "SELF_PURCHASE_NOT_ALLOWED", message: "You already own this project as seller" },
+        error: {
+          code: "SELF_PURCHASE_NOT_ALLOWED",
+          message: "You already own this project as seller",
+        },
       });
     }
 
@@ -267,37 +226,25 @@ export async function checkoutListing(req, res, next) {
       return res.json({
         success: true,
         alreadyOwned: true,
+        licenceKey: alreadyOwned.licenceKey,
         purchase: alreadyOwned,
       });
     }
 
-    const isFree = listing.pricingType === "free" || Number(listing.priceAmount) === 0;
-    const idempotencyKey =
-      parsed.data.idempotencyKey ||
-      req.header("idempotency-key") ||
-      `mp-order-${listing._id}-${buyerId}`;
+    const listingPrice = Number(listing.priceAmount ?? listing.price ?? 0);
+    const isFree =
+      listing.pricingType === "free" || (!Number.isNaN(listingPrice) && listingPrice <= 0);
 
-    let paymentTransactionId;
-    let amountPaid;
-    let currency;
-
-    if (isFree) {
-      paymentTransactionId = `free-${listing._id}-${buyerId}`;
-      amountPaid = 0;
-      currency = listing.currency || "USD";
-    } else {
-      const chargeResult = await chargeViaPaymentService({
-        listing,
-        buyerId,
-        buyerEmail: req.user?.email || null,
-        paymentMethod: parsed.data.paymentMethod,
-        idempotencyKey,
-        cookieHeader: req.header("cookie") || "",
-      });
-      paymentTransactionId = chargeResult.paymentTransactionId;
-      amountPaid = chargeResult.amountPaid;
-      currency = chargeResult.currency;
-    }
+    const amountPaid = isFree ? 0 : Math.max(0, Number(listingPrice.toFixed(2)));
+    const currency = String(listing.currency || "USD").toUpperCase();
+    const paymentMethod = isFree
+      ? "free_claim"
+      : parsed.data.paymentMethod || "card";
+    const paymentTransactionId =
+      parsed.data.paymentTransactionId ||
+      (isFree
+        ? `free-${listing._id}-${buyerId}`
+        : generateTransactionId("mp_pay"));
 
     const result = await recordPurchaseIdempotently({
       listing,
@@ -305,11 +252,13 @@ export async function checkoutListing(req, res, next) {
       paymentTransactionId,
       amountPaid,
       currency,
+      paymentMethod,
     });
 
     return res.status(result.alreadyExisted ? 200 : 201).json({
       success: true,
       alreadyOwned: result.alreadyExisted,
+      licenceKey: result.purchase.licenceKey,
       purchase: result.purchase,
     });
   } catch (err) {
@@ -317,7 +266,7 @@ export async function checkoutListing(req, res, next) {
   }
 }
 
-// POST /payments/confirm — Idempotent webhook / payment service confirmation endpoint
+// POST /payments/confirm — Idempotent webhook / order confirmation endpoint
 export async function confirmPaymentOrder(req, res, next) {
   try {
     const parsed = confirmPaymentSchema.safeParse(req.body || {});
@@ -332,8 +281,14 @@ export async function confirmPaymentOrder(req, res, next) {
       });
     }
 
-    const { listingId, buyerId: bodyBuyerId, paymentTransactionId, amountPaid, currency, status } =
-      parsed.data;
+    const {
+      listingId,
+      buyerId: bodyBuyerId,
+      paymentTransactionId,
+      amountPaid,
+      currency,
+      status,
+    } = parsed.data;
     const buyerId = bodyBuyerId || resolveUserId(req.user);
 
     if (!buyerId) {
@@ -344,11 +299,25 @@ export async function confirmPaymentOrder(req, res, next) {
     }
 
     if (status === "refunded") {
+      const existing = await MarketplacePurchase.findOne({
+        paymentTransactionId,
+      }).lean();
+
       const refunded = await MarketplacePurchase.findOneAndUpdate(
         { paymentTransactionId },
         { $set: { status: "refunded" } },
         { new: true }
       ).lean();
+
+      if (existing && existing.status === "completed") {
+        await MarketplaceListing.findByIdAndUpdate(existing.listingId, {
+          $inc: {
+            salesCount: -1,
+            totalEarnings: -(Number(existing.sellerNetEarning) || 0),
+            trendingScore: -2,
+          },
+        });
+      }
 
       return res.json({
         success: true,
@@ -357,7 +326,10 @@ export async function confirmPaymentOrder(req, res, next) {
       });
     }
 
-    const listing = await MarketplaceListing.findById(listingId).lean();
+    const lookupQuery = buildListingLookupQuery(listingId);
+    const listing = lookupQuery
+      ? await MarketplaceListing.findOne(lookupQuery).lean()
+      : null;
     if (!listing) {
       return res.status(404).json({
         success: false,
@@ -403,7 +375,7 @@ export async function getMyPurchases(req, res, next) {
       .populate({
         path: "listingId",
         select:
-          "title slug shortSummary category detectedFramework techStack licenceType thumbnailUrl demoUrl setupInstructionsMd readmeMd sellerName activeVersionId",
+          "title slug shortSummary category detectedFramework techStack builtWith setupCommands licenceType studioPermissionGranted studioAccessStatus thumbnailUrl demoUrl setupInstructionsMd readmeMd sellerName activeVersionId",
       })
       .populate({
         path: "versionId",
@@ -425,6 +397,16 @@ export async function getMyPurchases(req, res, next) {
 export async function upsertListingReview(req, res, next) {
   try {
     const buyerId = resolveUserId(req.user);
+    if (!buyerId) {
+      return res.status(401).json({
+        success: false,
+        error: {
+          code: "UNAUTHORIZED",
+          message: "Please sign in first to submit a review",
+        },
+      });
+    }
+
     const parsed = reviewSchema.safeParse(req.body || {});
     if (!parsed.success) {
       return res.status(400).json({
@@ -437,7 +419,11 @@ export async function upsertListingReview(req, res, next) {
       });
     }
 
-    const listing = await MarketplaceListing.findById(req.params.listingId).lean();
+    const rawIdOrSlug = req.params.listingId || req.params.id;
+    const lookupQuery = buildListingLookupQuery(rawIdOrSlug);
+    const listing = lookupQuery
+      ? await MarketplaceListing.findOne(lookupQuery).lean()
+      : null;
     if (!listing || listing.status !== "approved") {
       return res.status(404).json({
         success: false,
@@ -456,7 +442,8 @@ export async function upsertListingReview(req, res, next) {
         success: false,
         error: {
           code: "PURCHASE_REQUIRED",
-          message: "Only users who have acquired this project can leave a review",
+          message:
+            "Only users who have acquired this project can leave a review",
         },
       });
     }

@@ -12,7 +12,8 @@ import {
   refineProjectBrief,
   approveAndBuildProject,
   reviseProjectEndpoint,
-  getDeployBundle
+  getDeployBundle,
+  exportProjectBundle,
 } from "../controllers/projectController.js";
 import { authMiddleware } from "../authMiddleware/authMiddleware.js";
 import { chat, autoFixError } from "../controllers/chatController.js";
@@ -21,8 +22,18 @@ import {
   connectExternalDatabase,
   createLocalTunnelSession,
 } from "../controllers/databaseController.js";
+import { importMarketplaceProject } from "../controllers/marketplaceImportController.js";
 
 const projectRouter = Router();
+
+// Marketplace Studio Import & Export Routes (before authMiddleware for service-to-service calls)projectRouter.post("/import-marketplace", importMarketplaceProject);
+projectRouter.post("/api/projects/import-marketplace", importMarketplaceProject);
+projectRouter.post("/projects/import-marketplace", importMarketplaceProject);
+
+projectRouter.post("/:id/export-bundle", exportProjectBundle);
+projectRouter.post("/api/projects/:id/export-bundle", exportProjectBundle);
+projectRouter.post("/projects/:id/export-bundle", exportProjectBundle);
+
 
 // Public Route
 projectRouter.get("/public/:id", getPublicProject);

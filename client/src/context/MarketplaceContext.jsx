@@ -6,18 +6,24 @@ const MarketplaceContext = createContext(null);
 const MARKETPLACE_PREFIX = "/api/marketplace";
 
 async function requestJson(path, options = {}) {
-  const isFormData = options.body instanceof FormData;
+  const isFormData =
+    typeof FormData !== "undefined" && options.body instanceof FormData;
   const method = (options.method || "GET").toLowerCase();
+
+  const headers = { ...(options.headers || {}) };
+  if (isFormData) {
+    delete headers["Content-Type"];
+    delete headers["content-type"];
+  } else if (options.body !== undefined && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
 
   try {
     const res = await api.request({
       url: `${MARKETPLACE_PREFIX}${path}`,
       method,
       data: options.body,
-      headers: {
-        ...(isFormData ? { "Content-Type": "multipart/form-data" } : {}),
-        ...(options.headers || {}),
-      },
+      headers,
     });
 
     const data = res?.data ?? {};
@@ -47,6 +53,21 @@ async function requestJson(path, options = {}) {
     }
     throw axiosErr;
   }
+}
+
+function normalizeSellerStats(rawStats, items) {
+  if (!rawStats && !Array.isArray(items)) return null;
+  const stats = rawStats || {};
+  const listCount = Array.isArray(items) ? items.length : 0;
+  return {
+    ...stats,
+    totalListings:
+      stats.totalListings ?? stats.counts?.all ?? listCount,
+    totalSales: stats.totalSales ?? 0,
+    grossSalesVolume: stats.grossSalesVolume ?? 0,
+    totalEarnings: stats.totalEarnings ?? stats.netEarnings ?? 0,
+    netEarnings: stats.netEarnings ?? stats.totalEarnings ?? 0,
+  };
 }
 
 export function MarketplaceProvider({ children }) {
@@ -95,7 +116,29 @@ export function MarketplaceProvider({ children }) {
     (idOrSlug) =>
       run(async () => {
         const data = await requestJson(`/listings/${encodeURIComponent(idOrSlug)}`);
-        setCurrentListing(data.listing || data.data || data);
+        const baseData =
+          data?.data && typeof data.data === "object" ? data.data : data;
+        const listingObj =
+          baseData?.listing && typeof baseData.listing === "object"
+            ? baseData.listing
+            : baseData;
+
+        const normalized = {
+          ...(typeof baseData === "object" ? baseData : {}),
+          listing: listingObj,
+          access:
+            baseData?.access ??
+            data?.access ??
+            listingObj?.access ??
+            null,
+          reviews:
+            baseData?.reviews ??
+            data?.reviews ??
+            listingObj?.reviews ??
+            [],
+        };
+
+        setCurrentListing(normalized);
         return data;
       }),
     [run]
@@ -157,8 +200,11 @@ export function MarketplaceProvider({ children }) {
       run(async () => {
         const qs = status ? `?status=${encodeURIComponent(status)}` : "";
         const data = await requestJson(`/seller/dashboard${qs}`);
-        setSellerListings(data.listings || data.items || []);
-        setSellerStats(data.stats || data.analytics || null);
+        const items = data.listings || data.items || [];
+        setSellerListings(items);
+        setSellerStats(
+          normalizeSellerStats(data.stats || data.analytics, items)
+        );
         return data;
       }),
     [run]
@@ -250,12 +296,31 @@ export function MarketplaceProvider({ children }) {
 
   const moderateListing = useCallback(
     (listingId, payload) =>
-      run(async () =>
-        requestJson(`/admin/listings/${encodeURIComponent(listingId)}/moderate`, {
-          method: "POST",
-          body: payload,
-        })
-      ),
+      run(async () => {
+        const data = await requestJson(
+          `/admin/listings/${encodeURIComponent(listingId)}/moderate`,
+          {
+            method: "POST",
+            body: payload,
+          }
+        );
+        if (data?.listing) {
+          setAdminListings((prev) =>
+            prev.map((item) =>
+              String(item._id) === String(listingId) ? data.listing : item
+            )
+          );
+          setCurrentListing((prev) => {
+            if (!prev) return prev;
+            const prevListing = prev?.listing || prev;
+            if (String(prevListing._id) !== String(listingId)) return prev;
+            return prev?.listing
+              ? { ...prev, listing: data.listing }
+              : data.listing;
+          });
+        }
+        return data;
+      }),
     [run]
   );
 
