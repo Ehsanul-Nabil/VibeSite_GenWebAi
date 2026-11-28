@@ -1,9 +1,46 @@
 import { buildMarketplaceRagGraph, Command } from "../services/marketplaceRagGraph.js";
+import { buildRankedListingsContext } from "../services/ragIndexer.js";
 
 const marketplaceRagGraph = buildMarketplaceRagGraph();
 
 function buildThreadConfig(threadId) {
   return { configurable: { thread_id: threadId } };
+}
+
+function buildSourcesFromRanked(rankedContext) {
+  if (!rankedContext?.matchedExact || !Array.isArray(rankedContext?.items)) {
+    return [];
+  }
+
+  return rankedContext.items.map((item) => ({
+    title: item.title || item.slug || "Marketplace Listing",
+    slug: item.slug || "",
+    url: item.slug ? `/marketplace/listings/${item.slug}` : "/marketplace",
+    category: item.category || "",
+    framework: item.detectedFramework || "",
+    pricingType: item.pricingType || "free",
+    priceAmount: item.priceAmount ?? 0,
+    currency: item.currency || "USD",
+    ratingAvg: Number(item.ratingAvg ?? 0),
+    ratingCount: Number(item.ratingCount ?? 0),
+    salesCount: Number(item.salesCount ?? 0),
+    trendingScore: Number(item.trendingScore ?? 0),
+    external: false,
+  }));
+}
+
+function mergeSources(primarySources = [], secondarySources = []) {
+  const seen = new Set();
+  const merged = [];
+
+  for (const src of [...primarySources, ...secondarySources]) {
+    const key = String(src?.slug || src?.url || src?.title || "").toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(src);
+  }
+
+  return merged;
 }
 
 export async function chatWithMarketplaceRag(req, res) {
@@ -30,8 +67,13 @@ export async function chatWithMarketplaceRag(req, res) {
         : {};
     const topK = Math.min(Math.max(Number(req.body?.topK) || 5, 1), 10);
 
+    const rankedContext = await buildRankedListingsContext(message).catch((err) => {
+      console.warn("[RAG Ranking Lookup Warning]:", err?.message || err);
+      return null;
+    });
+
     const result = await marketplaceRagGraph.invoke(
-      { message, history, filters, topK },
+      { message, history, filters, topK, rankedContext },
       buildThreadConfig(threadId)
     );
 
@@ -49,13 +91,16 @@ export async function chatWithMarketplaceRag(req, res) {
       });
     }
 
+    const rankedSources = buildSourcesFromRanked(rankedContext);
+    const finalSources = mergeSources(rankedSources, result?.sources || []);
+
     return res.json({
       ok: true,
       status: "completed",
       threadId,
       mode: result.sourceMode,
       answer: result.answer,
-      sources: result.sources || [],
+      sources: finalSources,
     });
   } catch (err) {
     console.error("[RAG Chat Error]:", err);
