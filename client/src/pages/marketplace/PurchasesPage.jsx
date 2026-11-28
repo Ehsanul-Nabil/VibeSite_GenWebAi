@@ -99,7 +99,8 @@ export default function PurchasesPage() {
     }
   };
 
-  const handleOpenStudio = async (purchaseOrListingId, actionKey) => {
+
+ const handleOpenStudio = async (purchaseOrListingId, actionKey) => {
     setBusyId(actionKey);
     setStatusMsg(null);
     try {
@@ -110,7 +111,7 @@ export default function PurchasesPage() {
         res?.studioProjectId ||
         res?.id;
       if (projectId) {
-        navigate(`/studio/projects/${projectId}`);
+        navigate(`/project/${projectId}`);
       } else if (res?.redirectUrl) {
         navigate(res.redirectUrl);
       } else {
@@ -123,6 +124,7 @@ export default function PurchasesPage() {
     }
   };
 
+  
   return (
     <div className="min-h-screen bg-[#040404] text-white px-6 py-10">
       <div className="max-w-5xl mx-auto space-y-6">

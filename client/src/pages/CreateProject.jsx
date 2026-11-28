@@ -298,9 +298,14 @@ import {
   Wand2,
   FolderUp,
   FileArchive,
+  X,
+  Plus,
 } from "lucide-react";
 import api from "../api/api";
-import { importProjectToBackend } from "../utils/importProject";
+import {
+  importProjectToBackend,
+  pickSingleDirectory,
+} from "../utils/importProject";
 
 const GATEWAY_URL = import.meta.env.VITE_SERVER_URL || "http://localhost:3000";
 
@@ -348,6 +353,7 @@ export default function CreateProject() {
   const [includeDatabase, setIncludeDatabase] = useState(true);
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [queuedFolders, setQueuedFolders] = useState([]);
 
   const isBusy = creating || importing;
 
@@ -391,26 +397,55 @@ export default function CreateProject() {
     }
   };
 
-  const handleImportSource = async (source) => {
-    if (!source || isBusy) return;
-
+  const runImport = async ({ source, sources }) => {
+    if (isBusy) return;
     setImporting(true);
     try {
-      const { project, fileCount } = await importProjectToBackend({
+      const result = await importProjectToBackend({
         api,
         gatewayUrl: GATEWAY_URL,
         source,
+        sources,
         name: projectName,
         prompt,
       });
 
-      toast.success(`Imported ${fileCount} files! Opening Studio...`);
-      navigate(`/project/${project._id}`);
+      if (result.collisions?.length) {
+        toast(
+          `Imported ${result.fileCount} files (${result.collisions.length} duplicate path(s) overwritten).`
+        );
+      } else {
+        toast.success(`Imported ${result.fileCount} files! Opening Studio...`);
+      }
+
+      navigate(`/project/${result.project._id}`);
     } catch (err) {
       handleAuthOrApiError(err, "Failed to import project");
     } finally {
       setImporting(false);
     }
+  };
+
+  const handleAddFolder = async () => {
+    if (isBusy) return;
+    try {
+      const picked = await pickSingleDirectory(queuedFolders.length);
+      if (picked) {
+        setQueuedFolders((prev) => [...prev, picked]);
+        toast.success(`Added folder "${picked.folderName}"`);
+        return;
+      }
+      if (picked === null) {
+        return;
+      }
+      folderInputRef.current?.click();
+    } catch (err) {
+      handleAuthOrApiError(err, "Failed to select folder");
+    }
+  };
+
+  const removeQueuedFolder = (id) => {
+    setQueuedFolders((prev) => prev.filter((item) => item.id !== id));
   };
 
   return (
@@ -435,7 +470,7 @@ export default function CreateProject() {
           <button
             type="button"
             disabled={isBusy}
-            onClick={() => folderInputRef.current?.click()}
+            onClick={handleAddFolder}
             className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 border border-zinc-700/80 text-xs font-medium text-zinc-200 flex items-center gap-1.5 transition"
           >
             {importing ? (
@@ -443,7 +478,7 @@ export default function CreateProject() {
             ) : (
               <FolderUp className="w-3.5 h-3.5 text-indigo-400" />
             )}
-            <span>Import Folder</span>
+            <span>Add Folder</span>
           </button>
 
           <button
@@ -459,14 +494,28 @@ export default function CreateProject() {
           <input
             ref={folderInputRef}
             type="file"
-            webkitdirectory=""
-            directory=""
+            webkitdirectory="true"
+            directory="true"
             multiple
             hidden
             onChange={(e) => {
-              const files = e.target.files;
+              const fileList = Array.from(e.target.files || []);
               e.target.value = "";
-              if (files?.length) handleImportSource(files);
+              if (!fileList.length) return;
+              const rootName =
+                fileList[0].webkitRelativePath?.split("/")[0] || "Folder";
+              setQueuedFolders((prev) => [
+                ...prev,
+                {
+                  id: `${rootName}-${Date.now()}-${prev.length}`,
+                  folderName: rootName,
+                  entries: fileList.map((file) => ({
+                    file,
+                    relPath: file.webkitRelativePath || file.name,
+                  })),
+                },
+              ]);
+              toast.success(`Added folder "${rootName}"`);
             }}
           />
 
@@ -478,7 +527,7 @@ export default function CreateProject() {
             onChange={(e) => {
               const file = e.target.files?.[0];
               e.target.value = "";
-              if (file) handleImportSource(file);
+              if (file) runImport({ source: file });
             }}
           />
 
@@ -497,16 +546,76 @@ export default function CreateProject() {
             Create a New Project
           </h1>
           <p className="text-sm text-zinc-400 mt-1.5">
-            Describe what you want to build or import a folder or `.zip` archive from your PC into Studio.
+            Describe what you want to build, add one or more folders, or import a{" "}
+            <code className="text-zinc-300">.zip</code> archive.
           </p>
         </div>
+
+        {/* Queued Multi-Folder Staging Bar */}
+        {queuedFolders.length > 0 && (
+          <div className="mb-6 bg-indigo-950/30 border border-indigo-500/30 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                Queued Folders ({queuedFolders.length})
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {queuedFolders.map((folder) => (
+                  <span
+                    key={folder.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-zinc-900 border border-zinc-700 text-xs text-zinc-200"
+                  >
+                    <span className="font-mono">{folder.folderName}/</span>
+                    <span className="text-zinc-400">
+                      ({folder.entries.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeQueuedFolder(folder.id)}
+                      className="text-zinc-400 hover:text-rose-400"
+                      title="Remove folder"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleAddFolder}
+                className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-xs font-medium text-zinc-200 flex items-center gap-1.5 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Another</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => runImport({ sources: queuedFolders })}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 transition"
+              >
+                {importing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FolderUp className="w-3.5 h-3.5" />
+                )}
+                <span>Import {queuedFolders.length} Folder(s)</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleCreateProject} className="space-y-6">
           {/* Optional Project Name */}
           <div className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-5 space-y-4">
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">
-                Project Name <span className="text-zinc-600 normal-case">(optional)</span>
+                Project Name{" "}
+                <span className="text-zinc-600 normal-case">(optional)</span>
               </label>
               <input
                 type="text"

@@ -1,12 +1,50 @@
-import fs from "fs/promises";
-import path from "path";
 import mongoose from "mongoose";
 import yauzl from "yauzl";
 import { Project } from "../models/Project.js";
 
-const BUNDLE_STORAGE_ROOT =
-  process.env.MARKETPLACE_BUNDLE_DIR ||
-  path.resolve(process.cwd(), "storage", "marketplace-bundles");
+const IGNORED_SEGMENTS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".vite",
+  "coverage",
+  "__MACOSX",
+  ".DS_Store",
+]);
+
+const BINARY_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".svgz",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".eot",
+  ".otf",
+  ".pdf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".7z",
+  ".mp3",
+  ".mp4",
+  ".wav",
+  ".avi",
+  ".mov",
+  ".exe",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".db",
+  ".sqlite",
+  ".lockb",
+]);
 
 function resolveRawOwner(req) {
   return (
@@ -23,47 +61,96 @@ function resolveRawOwner(req) {
 function toObjectIdOrNull(value) {
   if (!value) return null;
   const str = String(value).trim();
-  if (mongoose.Types.ObjectId.isValid(str) && String(new mongoose.Types.ObjectId(str)) === str) {
+  if (
+    mongoose.Types.ObjectId.isValid(str) &&
+    String(new mongoose.Types.ObjectId(str)) === str
+  ) {
     return new mongoose.Types.ObjectId(str);
   }
   return null;
 }
 
-function resolveLocalBundlePath(sourceBundleKey) {
-  if (!sourceBundleKey) return null;
-  const normalizedKey = String(sourceBundleKey).replace(/^\/+/, "");
-  const resolved = path.resolve(BUNDLE_STORAGE_ROOT, normalizedKey);
-  const rootWithSep = BUNDLE_STORAGE_ROOT.endsWith(path.sep)
-    ? BUNDLE_STORAGE_ROOT
-    : `${BUNDLE_STORAGE_ROOT}${path.sep}`;
+function isLikelyBinary(filePath, content) {
+  const lower = filePath.toLowerCase();
+  const dotIdx = lower.lastIndexOf(".");
+  if (dotIdx !== -1 && BINARY_EXTENSIONS.has(lower.slice(dotIdx))) {
+    return true;
+  }
+  return typeof content === "string" && content.includes("\u0000");
+}
 
-  if (resolved !== BUNDLE_STORAGE_ROOT && !resolved.startsWith(rootWithSep)) {
+function normalizeZipEntryPath(rawPath) {
+  const cleaned = String(rawPath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (!parts.length) return null;
+  if (parts.some((seg) => IGNORED_SEGMENTS.has(seg) || seg === "..")) {
     return null;
   }
-  return resolved;
+  const normalized = `/${parts.join("/")}`;
+  if (
+    normalized === "/" ||
+    normalized === "/__proto__" ||
+    normalized === "/constructor" ||
+    normalized === "/prototype"
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function stripSingleTopFolder(fileMap) {
+  const keys = Object.keys(fileMap);
+  if (keys.length === 0) return fileMap;
+
+  const hasRootManifest = keys.some((k) =>
+    ["/package.json", "/index.html"].includes(k)
+  );
+  if (hasRootManifest) return fileMap;
+
+  const topFolders = new Set(
+    keys
+      .map((k) => {
+        const parts = k.split("/").filter(Boolean);
+        return parts.length > 1 ? parts[0] : null;
+      })
+      .filter(Boolean)
+  );
+
+  if (topFolders.size !== 1) return fileMap;
+  const [singleRoot] = topFolders;
+  const prefix = `/${singleRoot}/`;
+
+  const stripped = {};
+  for (const [filePath, content] of Object.entries(fileMap)) {
+    const nextPath = filePath.startsWith(prefix)
+      ? `/${filePath.slice(prefix.length)}`
+      : filePath;
+    if (nextPath && nextPath !== "/") stripped[nextPath] = content;
+  }
+
+  return Object.keys(stripped).length > 0 ? stripped : fileMap;
 }
 
 function extractFilesFromZipBuffer(buffer) {
-  return new Promise((resolve) => {
-    const files = {};
+  return new Promise((resolve, reject) => {
+    const rawFiles = {};
     yauzl.fromBuffer(buffer, { lazyEntries: true }, (err, zipfile) => {
       if (err || !zipfile) {
-        return resolve(files);
+        return reject(err || new Error("Failed to open zip archive"));
       }
 
       zipfile.readEntry();
 
       zipfile.on("entry", (entry) => {
-        const cleanName = String(entry.fileName || "")
-          .replace(/\\/g, "/")
-          .replace(/^\/+/, "");
+        if (/\/$/.test(entry.fileName || "")) {
+          zipfile.readEntry();
+          return;
+        }
 
-        if (
-          !cleanName ||
-          /\/$/.test(cleanName) ||
-          cleanName.includes("..") ||
-          /(^|\/)(node_modules|\.git|\.next|dist|build)(\/|$)/.test(cleanName)
-        ) {
+        const normalizedPath = normalizeZipEntryPath(entry.fileName);
+        if (!normalizedPath) {
           zipfile.readEntry();
           return;
         }
@@ -77,29 +164,42 @@ function extractFilesFromZipBuffer(buffer) {
           const chunks = [];
           stream.on("data", (chunk) => chunks.push(chunk));
           stream.on("end", () => {
-            files[cleanName] = Buffer.concat(chunks).toString("utf8");
+            const text = Buffer.concat(chunks).toString("utf8");
+            if (!isLikelyBinary(normalizedPath, text)) {
+              rawFiles[normalizedPath] = text;
+            }
             zipfile.readEntry();
           });
           stream.on("error", () => zipfile.readEntry());
         });
       });
 
-      zipfile.on("end", () => resolve(files));
-      zipfile.on("error", () => resolve(files));
+      zipfile.on("end", () => resolve(stripSingleTopFolder(rawFiles)));
+      zipfile.on("error", (zipErr) => reject(zipErr));
     });
   });
 }
 
-async function loadBundleFiles(sourceBundleKey) {
-  const diskPath = resolveLocalBundlePath(sourceBundleKey);
-  if (!diskPath) return {};
-  try {
-    const buffer = await fs.readFile(diskPath);
-    if (!buffer || buffer.length === 0) return {};
-    return await extractFilesFromZipBuffer(buffer);
-  } catch {
-    return {};
-  }
+async function loadBundleFilesFromUrl(sourceBundleUrl, req) {
+  if (!sourceBundleUrl || typeof fetch !== "function") return {};
+
+  const headers = {};
+  const auth = req?.header("authorization");
+  const cookie = req?.header("cookie");
+  const userId = req?.header("x-user-id");
+
+  if (auth) headers.Authorization = auth;
+  if (cookie) headers.Cookie = cookie;
+  if (userId) headers["x-user-id"] = userId;
+
+  const res = await fetch(sourceBundleUrl, { headers });
+  if (!res.ok) return {};
+
+  const arrayBuf = await res.arrayBuffer();
+  const buffer = Buffer.from(arrayBuf);
+  if (!buffer.length) return {};
+
+  return extractFilesFromZipBuffer(buffer);
 }
 
 export async function importMarketplaceProject(req, res, next) {
@@ -112,7 +212,8 @@ export async function importMarketplaceProject(req, res, next) {
         success: false,
         error: {
           code: "INVALID_OWNER_ID",
-          message: "A valid ObjectId owner/user ID is required to create a Studio project",
+          message:
+            "A valid ObjectId owner/user ID is required to create a Studio project",
         },
       });
     }
@@ -130,7 +231,9 @@ export async function importMarketplaceProject(req, res, next) {
       marketplaceMetadata = {},
     } = req.body || {};
 
-    const extractedFiles = await loadBundleFiles(sourceBundleKey);
+    const extractedFiles = await loadBundleFilesFromUrl(sourceBundleUrl, req);
+    const fileKeys = Object.keys(extractedFiles);
+
     const resolvedName = String(
       projectName ||
         marketplaceMetadata?.listingSlug ||
@@ -157,14 +260,14 @@ export async function importMarketplaceProject(req, res, next) {
       files: extractedFiles,
       status: "completed",
       version: 1,
-      filesGenerated: Object.keys(extractedFiles),
+      filesGenerated: fileKeys,
       messages: [
         {
           role: "assistant",
           content: `Imported "${resolvedName}" from Marketplace${
-            Object.keys(extractedFiles).length > 0
-              ? ` with ${Object.keys(extractedFiles).length} files.`
-              : "."
+            fileKeys.length > 0
+              ? ` with ${fileKeys.length} files.`
+              : " (no files extracted—ensure sourceBundleUrl returns the .zip)."
           }`,
           quickReplies: [],
         },
@@ -177,13 +280,14 @@ export async function importMarketplaceProject(req, res, next) {
       success: true,
       projectId,
       studioProjectId: projectId,
-      redirectUrl: `/builder/${projectId}`,
+      redirectUrl: `/project/${projectId}`,
       project,
       importMeta: {
         sourceBundleUrl,
         sourceBundleKey,
         sha256,
         version,
+        extractedFileCount: fileKeys.length,
         marketplaceMetadata,
       },
     });

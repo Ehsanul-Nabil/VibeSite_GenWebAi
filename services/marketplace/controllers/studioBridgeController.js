@@ -56,11 +56,17 @@ function hasStudioUploadPermission(listing) {
   return listing.status === "approved";
 }
 
-/**
- * Resolves either a listingId or purchaseId and verifies whether userId has
- * legitimate access to the listing's private source bundle.
- * Explicitly selects +sourceBundleKey only after authorization passes.
- */
+function buildFallbackDownloadUrl(req, id) {
+  const baseUrl =
+    process.env.MARKETPLACE_SERVICE_URL ||
+    process.env.PUBLIC_API_URL ||
+    `${req.protocol}://${req.get("host")}`;
+  if (!baseUrl || !id) return null;
+  return `${baseUrl.replace(/\/$/, "")}/api/marketplace/downloads/${encodeURIComponent(
+    String(id)
+  )}`;
+}
+
 async function resolveAuthorizedBundle({ id, user }) {
   const userId = resolveUserId(user);
   if (!userId) {
@@ -104,18 +110,18 @@ async function resolveAuthorizedBundle({ id, user }) {
     purchase = await MarketplacePurchase.findOne({
       listingId: listing._id,
       buyerId: userId,
-      status: "completed",
+      status: { $in: ["completed", "paid", "active", "claimed"] },
     }).lean();
   }
 
-  const isOwner = String(listing.sellerId) === String(userId);
+  const isOwner =
+    Boolean(listing.sellerId) && String(listing.sellerId) === String(userId);
   const isAdmin = String(user.role || "").toLowerCase() === "admin";
   const isBuyer = Boolean(
     purchase && String(purchase.buyerId) === String(userId)
   );
   const isFreeApproved =
     listing.pricingType === "free" && listing.status === "approved";
-  const studioPermitted = hasStudioUploadPermission(listing);
 
   if (!isOwner && !isAdmin && !isBuyer && !isFreeApproved) {
     return {
@@ -126,7 +132,10 @@ async function resolveAuthorizedBundle({ id, user }) {
     };
   }
 
-  if (!isAdmin && !studioPermitted) {
+  const studioPermitted =
+    isAdmin || isOwner || isBuyer || hasStudioUploadPermission(listing);
+
+  if (!studioPermitted) {
     return {
       authorized: false,
       statusCode: 403,
@@ -167,9 +176,6 @@ async function resolveAuthorizedBundle({ id, user }) {
   };
 }
 
-/**
- * Generates a short-lived signed download URL via your object storage adapter.
- */
 async function createSignedBundleDownloadUrl({
   sourceBundleKey,
   expiresInSeconds = 90,
@@ -191,9 +197,6 @@ async function createSignedBundleDownloadUrl({
   };
 }
 
-/**
- * Calls your existing Project Service to import the authorized bundle into VibeSite Studio.
- */
 async function importBundleIntoProjectService({
   userId,
   cookieHeader,
@@ -280,7 +283,7 @@ async function importBundleIntoProjectService({
 
   return {
     studioProjectId: String(studioProjectId),
-    redirectUrl: data?.redirectUrl || `/studio/projects/${studioProjectId}`,
+    redirectUrl: `/project/${studioProjectId}`,
   };
 }
 
@@ -343,7 +346,7 @@ export async function getAuthorizedSourceDownload(req, res, next) {
   }
 }
 
-// POST /studio/import/:id — "Open in Studio" handoff into existing VibeSite Studio editor
+// POST /studio/import/:id — "Open in Studio" handoff into /project/:id
 export async function openProjectInStudio(req, res, next) {
   try {
     const access = await resolveAuthorizedBundle({
@@ -363,6 +366,13 @@ export async function openProjectInStudio(req, res, next) {
       expiresInSeconds: 120,
     });
 
+    const effectiveSignedDownload = signed?.url
+      ? signed
+      : {
+          ...signed,
+          url: buildFallbackDownloadUrl(req, req.params.id),
+        };
+
     const imported = await importBundleIntoProjectService({
       userId: access.userId,
       cookieHeader: req.header("cookie") || "",
@@ -372,14 +382,16 @@ export async function openProjectInStudio(req, res, next) {
       studioPermitted: access.studioPermitted,
       licenceType: access.licenceType,
       licenceKey: access.licenceKey,
-      signedDownload: signed,
+      signedDownload: effectiveSignedDownload,
     });
+
+    const projectUrl = `/project/${imported.studioProjectId}`;
 
     return res.status(201).json({
       success: true,
       projectId: imported.studioProjectId,
       studioProjectId: imported.studioProjectId,
-      redirectUrl: imported.redirectUrl,
+      redirectUrl: projectUrl,
       licence: {
         licenceType: access.licenceType,
         licenceKey: access.licenceKey,
