@@ -290,6 +290,42 @@ const executorSocketProxy = createProxyMiddleware({
 });
 app.use("/socket.io", executorSocketProxy);
 
+// 8. VibeFusion Multi-Model AI Service (Port 4006)
+// 8. VibeFusion Multi-Model AI Service (Port 4006)
+const VIBEFUSION_SERVICE_URL =
+  process.env.VIBEFUSION_SERVICE_URL || "http://localhost:4006";
+
+app.use(
+  "/api/vibefusion",
+  (req, _res, next) => {
+    console.log(
+      `[Gateway] Proxying ${req.method} ${req.originalUrl} -> ${VIBEFUSION_SERVICE_URL}`
+    );
+    next();
+  },
+  createProxyMiddleware({
+    target: VIBEFUSION_SERVICE_URL,
+    changeOrigin: true,
+    proxyTimeout: 0,
+    timeout: 0,
+    pathRewrite: (path) => `/api/fusion${path}`,
+    onProxyRes: (proxyRes) => {
+      proxyRes.headers["cache-control"] = "no-cache, no-transform";
+      proxyRes.headers["x-accel-buffering"] = "no";
+      proxyRes.headers["connection"] = "keep-alive";
+    },
+    onError: (err, _req, res) => {
+      console.error(
+        `[Gateway Proxy Error] Failed to reach VibeFusion Service at ${VIBEFUSION_SERVICE_URL}:`,
+        err.message
+      );
+      if (!res.headersSent) {
+        res.status(502).json({ error: "VibeFusion Service unavailable" });
+      }
+    },
+  })
+);
+
 const port = process.env.PORT || 3000;
 
 const server = app.listen(port, () => {

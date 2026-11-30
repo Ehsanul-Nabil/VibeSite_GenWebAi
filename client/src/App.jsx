@@ -1,3 +1,4 @@
+
 // import { Navigate, Route, Routes } from 'react-router-dom';
 // import { Toaster } from 'react-hot-toast';
 // import { MarketplaceProvider } from './context/MarketplaceContext';
@@ -22,6 +23,8 @@
 // import WorkspaceIDE from './pages/WorkspaceIDE';
 // import CreateProject from './pages/CreateProject';
 // import MarketplaceCheckoutPage from './pages/marketplace/MarketplaceCheckoutPage';
+// import PublishedProject from './pages/PublishedProject';
+// import MarketplacePreviewPage from './pages/marketplace/MarketplacePreviewPage';
 
 // const App = () => {
 //   return (
@@ -41,9 +44,10 @@
 //           <Route path="/marketplace/seller" element={<SellerDashboardPage />} />
 //           <Route path="/marketplace/purchases" element={<PurchasesPage />} />
 //           <Route path="/marketplace/admin" element={<AdminModerationPage />} />
-//           <Route path="/marketplace/checkout/:idOrSlug" element={<MarketplaceCheckoutPage />}/>
+//           <Route path="/marketplace/checkout/:idOrSlug" element={<MarketplaceCheckoutPage />} />
 //           <Route path="/marketplace/listings/:idOrSlug" element={<ListingDetailPage />} />
 //           <Route path="/marketplace/:id" element={<ListingDetailPage />} />
+//           <Route path="/marketplace/preview/:idOrSlug" element={<MarketplacePreviewPage />} />
 
 //           <Route path="/pricing" element={<Pricing />} />
 
@@ -53,9 +57,13 @@
 //           <Route path="/automate/agents/new" element={<CreateAgent />} />
 //           <Route path="/automate/integrations" element={<Integration />} />
 
+//           {/* Studio / Workspace IDE Routes */}
 //           <Route path="/project/:id" element={<WorkspaceIDE />} />
 //           <Route path="/create" element={<CreateProject />} />
 //         </Route>
+//           {/* Publish Project */}
+//           <Route path="/published/:id" element={<PublishedProject />} />
+
 
 //         {/* Catch-all */}
 //         <Route path="*" element={<Navigate to="/" replace />} />
@@ -88,6 +96,9 @@ import AutomateHome from './pages/automate/Home';
 import Agents from './pages/automate/Agents';
 import CreateAgent from './pages/automate/CreateAgent';
 import Integration from './pages/automate/Integration';
+
+import VibeFusionWorkspace from './pages/vibeFusion/VibeFusionWorkspace';
+
 import WorkspaceIDE from './pages/WorkspaceIDE';
 import CreateProject from './pages/CreateProject';
 import MarketplaceCheckoutPage from './pages/marketplace/MarketplaceCheckoutPage';
@@ -125,13 +136,19 @@ const App = () => {
           <Route path="/automate/agents/new" element={<CreateAgent />} />
           <Route path="/automate/integrations" element={<Integration />} />
 
+          {/* VibeFusion AI Workspace Routes */}
+          <Route path="/vibefusion" element={<VibeFusionWorkspace />} />
+          <Route path="/vibefusion/chat" element={<VibeFusionWorkspace initialMode="chat" />} />
+          <Route path="/vibefusion/compare" element={<VibeFusionWorkspace initialMode="compare" />} />
+          <Route path="/vibefusion/consensus" element={<VibeFusionWorkspace initialMode="consensus" />} />
+
           {/* Studio / Workspace IDE Routes */}
           <Route path="/project/:id" element={<WorkspaceIDE />} />
           <Route path="/create" element={<CreateProject />} />
         </Route>
-          {/* Publish Project */}
-          <Route path="/published/:id" element={<PublishedProject />} />
 
+        {/* Publish Project */}
+        <Route path="/published/:id" element={<PublishedProject />} />
 
         {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
