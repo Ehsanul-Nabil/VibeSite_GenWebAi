@@ -1,5 +1,3 @@
-
-
 import React, { createContext, useCallback, useContext, useState } from "react";
 import api from "../api/api";
 
@@ -234,12 +232,33 @@ export function MarketplaceProvider({ children }) {
 
   const updateListing = useCallback(
     (listingId, payload) =>
-      run(async () =>
-        requestJson(`/seller/listings/${encodeURIComponent(listingId)}`, {
-          method: "PATCH",
-          body: payload,
-        })
-      ),
+      run(async () => {
+        const data = await requestJson(
+          `/seller/listings/${encodeURIComponent(listingId)}`,
+          {
+            method: "PATCH",
+            body: payload,
+          }
+        );
+
+        if (data?.listing) {
+          setSellerListings((prev) =>
+            (Array.isArray(prev) ? prev : []).map((item) =>
+              String(item._id) === String(listingId) ? data.listing : item
+            )
+          );
+          setCurrentListing((prev) => {
+            if (!prev) return prev;
+            const prevListing = prev?.listing || prev;
+            if (String(prevListing._id) !== String(listingId)) return prev;
+            return prev?.listing
+              ? { ...prev, listing: data.listing }
+              : data.listing;
+          });
+        }
+
+        return data;
+      }),
     [run]
   );
 

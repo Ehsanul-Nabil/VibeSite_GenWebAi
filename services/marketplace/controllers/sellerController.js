@@ -17,6 +17,90 @@ const BUNDLE_STORAGE_ROOT =
   process.env.MARKETPLACE_BUNDLE_DIR ||
   path.resolve(process.cwd(), "storage", "marketplace-bundles");
 
+const ALLOWED_CLOUD_NAME = (
+  process.env.CLOUDINARY_CLOUD_NAME ||
+  process.env.VITE_CLOUDINARY_CLOUD_NAME ||
+  ""
+).trim();
+
+function isValidCloudinaryUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+
+  try {
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === "https:";
+    const isCloudinaryHost = parsed.hostname === "res.cloudinary.com";
+    const matchesCloud =
+      !ALLOWED_CLOUD_NAME ||
+      parsed.pathname.startsWith(`/${ALLOWED_CLOUD_NAME}/`);
+
+    return isHttps && isCloudinaryHost && matchesCloud;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeScreenshotsInput(rawScreenshots) {
+  let list = rawScreenshots;
+
+  if (typeof list === "string" && list.trim()) {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = list
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+  }
+
+  if (!Array.isArray(list)) {
+    return [];
+  }
+
+  const seenUrls = new Set();
+  const normalized = [];
+
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    const url =
+      typeof entry === "string"
+        ? entry.trim()
+        : typeof entry?.url === "string"
+        ? entry.url.trim()
+        : "";
+
+    if (!isValidCloudinaryUrl(url) || seenUrls.has(url)) {
+      continue;
+    }
+    seenUrls.add(url);
+
+    const caption =
+      typeof entry === "object" && typeof entry?.caption === "string"
+        ? entry.caption.trim().slice(0, 160)
+        : "";
+
+    const rawOrder =
+      typeof entry === "object" && Number.isFinite(Number(entry?.order))
+        ? Math.max(0, Math.floor(Number(entry.order)))
+        : normalized.length;
+
+    normalized.push({
+      url,
+      caption,
+      order: rawOrder,
+    });
+
+    if (normalized.length >= 15) {
+      break;
+    }
+  }
+
+  return normalized;
+}
+
 const updateListingSchema = z.object({
   title: z.string().trim().min(3).max(140).optional(),
   shortSummary: z.string().trim().min(10).max(280).optional(),
@@ -42,7 +126,7 @@ const updateListingSchema = z.object({
   screenshots: z
     .array(
       z.object({
-        url: z.string().trim().min(1),
+        url: z.string().trim().url().max(1000),
         caption: z.string().trim().max(160).optional().default(""),
         order: z.coerce.number().int().min(0).optional().default(0),
       })
@@ -437,7 +521,17 @@ export async function updateSellerListing(req, res, next) {
       });
     }
 
-    const parsed = updateListingSchema.safeParse(req.body);
+    const rawBody = req.body && typeof req.body === "object" ? { ...req.body } : {};
+    const hasScreenshotsField =
+      rawBody.screenshots !== undefined || rawBody.screenshotUrls !== undefined;
+
+    if (hasScreenshotsField) {
+      rawBody.screenshots = normalizeScreenshotsInput(
+        rawBody.screenshots !== undefined ? rawBody.screenshots : rawBody.screenshotUrls
+      );
+    }
+
+    const parsed = updateListingSchema.safeParse(rawBody);
     if (!parsed.success) {
       return res.status(400).json({
         success: false,
