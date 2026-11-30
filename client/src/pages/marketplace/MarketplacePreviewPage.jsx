@@ -334,18 +334,18 @@
 
 
 
-
 import React, { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { SandpackProvider, SandpackPreview } from "@codesandbox/sandpack-react";
 import { ArrowLeft, ExternalLink, Globe, Code2, Loader2, RefreshCw } from "lucide-react";
+import api from "../../api/api";
 import { useMarketplace } from "../../context/MarketplaceContext";
 
-const DEBUG_PREVIEW = true;
+const TRACE_PREVIEW = true;
 
-function debugLog(label, payload) {
-  if (!DEBUG_PREVIEW) return;
-  console.log(`[PreviewDebug] ${label}:`, payload);
+function traceLog(step, details) {
+  if (!TRACE_PREVIEW) return;
+  console.log(`[PreviewTrace] ${step}:`, details);
 }
 
 function findAppCandidate(mappedFiles) {
@@ -400,35 +400,40 @@ export default function MarketplacePreviewPage() {
   const [reloadKey, setReloadKey] = useState(0);
 
   const queryDemoUrl = (searchParams.get("demoUrl") || "").trim();
+  const backTarget = location.state?.from || "/marketplace";
 
   useEffect(() => {
-    debugLog("mount / params changed", {
+    traceLog("1. mount / route / state", {
       idOrSlug,
       queryDemoUrl,
-      locationStateKeys: location.state ? Object.keys(location.state) : null,
-      hasLocationStateFiles: Boolean(location.state?.files),
-      locationStateFileCount: location.state?.files
+      hasLocationState: Boolean(location.state),
+      locationStateFilesCount: location.state?.files
         ? Object.keys(location.state.files).length
         : 0,
+      contextPreviewFilesType: typeof previewFiles,
+      contextPreviewFilesCount:
+        previewFiles && typeof previewFiles === "object"
+          ? Object.keys(previewFiles).length
+          : 0,
     });
 
     if (location.state?.files) {
       setDirectFiles(location.state.files);
     }
-  }, [idOrSlug, queryDemoUrl, location.state]);
+  }, [idOrSlug, queryDemoUrl, location.state, previewFiles]);
 
   useEffect(() => {
     let active = true;
 
-    async function loadListingMeta() {
+    async function loadListingAndFiles() {
       if (!idOrSlug || queryDemoUrl) {
-        debugLog("skipping fetchListingByIdOrSlug", { idOrSlug, queryDemoUrl });
+        traceLog("2. skipped listing fetch", { idOrSlug, queryDemoUrl });
         return;
       }
 
       setLoading(true);
       setError("");
-      debugLog("calling fetchListingByIdOrSlug", idOrSlug);
+      traceLog("2. fetching listing", { idOrSlug, reloadKey });
 
       try {
         const data = await fetchListingByIdOrSlug(idOrSlug);
@@ -443,50 +448,88 @@ export default function MarketplacePreviewPage() {
 
         setListing(fetchedListing);
 
-        const candidateFiles =
+        let candidateFiles =
           base?.files ||
           base?.activeVersion?.files ||
           fetchedListing?.files ||
           fetchedListing?.project?.files ||
           null;
 
-        debugLog("listing response file check", {
-          responseKeys: data && typeof data === "object" ? Object.keys(data) : null,
-          listingKeys:
-            fetchedListing && typeof fetchedListing === "object"
-              ? Object.keys(fetchedListing)
-              : null,
+        traceLog("3. listing response inspected", {
+          listingId: fetchedListing?._id,
+          slug: fetchedListing?.slug,
+          status: fetchedListing?.status,
           publishMethod: fetchedListing?.publishMethod,
-          sourceStudioProjectId: fetchedListing?.sourceStudioProjectId,
-          activeVersionId: fetchedListing?.activeVersionId,
-          foundCandidateFiles: Boolean(candidateFiles),
-          candidateFileCount:
+          demoUrl: fetchedListing?.demoUrl || null,
+          activeVersionId: fetchedListing?.activeVersionId || null,
+          inlineCandidateFilesCount:
             candidateFiles && typeof candidateFiles === "object"
               ? Object.keys(candidateFiles).length
               : 0,
-          sampleFilePaths:
-            candidateFiles && typeof candidateFiles === "object"
-              ? Object.keys(candidateFiles).slice(0, 10)
-              : [],
         });
 
-        if (candidateFiles && typeof candidateFiles === "object") {
+        if (!candidateFiles && active) {
+          const previewEndpoint = `/api/marketplace/listings/${encodeURIComponent(
+            idOrSlug
+          )}/preview-files`;
+          traceLog("4. requesting preview-files endpoint", { previewEndpoint });
+
+          const previewAxiosRes = await api.get(previewEndpoint);
+          const previewData = previewAxiosRes?.data ?? null;
+
+          traceLog("5. preview-files response", {
+            ok: previewAxiosRes.status >= 200 && previewAxiosRes.status < 300,
+            status: previewAxiosRes.status,
+            contentType: previewAxiosRes.headers?.["content-type"] || null,
+            hasData: Boolean(previewData),
+            success: previewData?.success,
+            version: previewData?.version || null,
+            error: previewData?.error || null,
+            filesCount:
+              previewData?.files && typeof previewData.files === "object"
+                ? Object.keys(previewData.files).length
+                : 0,
+            samplePaths:
+              previewData?.files && typeof previewData.files === "object"
+                ? Object.keys(previewData.files).slice(0, 12)
+                : [],
+          });
+
+          if (
+            active &&
+            previewData?.files &&
+            typeof previewData.files === "object" &&
+            Object.keys(previewData.files).length > 0
+          ) {
+            candidateFiles = previewData.files;
+          }
+        }
+
+        if (active && candidateFiles && typeof candidateFiles === "object") {
           setDirectFiles((prev) => prev || candidateFiles);
         }
       } catch (err) {
         if (!active) return;
-        debugLog("fetchListingByIdOrSlug error", err);
-        setError(err?.message || "Failed to load listing preview.");
+        traceLog("ERROR loadListingAndFiles", {
+          message: err?.message,
+          status: err?.response?.status ?? err?.status,
+          code: err?.response?.data?.error?.code ?? err?.code,
+        });
+        setError(
+          err?.response?.data?.error?.message ||
+            err?.message ||
+            "Failed to load listing preview."
+        );
       } finally {
         if (active) setLoading(false);
       }
     }
 
-    loadListingMeta();
+    loadListingAndFiles();
     return () => {
       active = false;
     };
-  }, [idOrSlug, queryDemoUrl, fetchListingByIdOrSlug]);
+  }, [idOrSlug, queryDemoUrl, reloadKey, fetchListingByIdOrSlug]);
 
   const demoUrl =
     queryDemoUrl ||
@@ -496,20 +539,6 @@ export default function MarketplacePreviewPage() {
     "";
 
   const activeFiles = directFiles || previewFiles || null;
-
-  useEffect(() => {
-    debugLog("activeFiles state updated", {
-      hasDirectFiles: Boolean(directFiles),
-      directFileCount: directFiles ? Object.keys(directFiles).length : 0,
-      hasContextPreviewFiles: Boolean(previewFiles),
-      contextPreviewFileCount: previewFiles
-        ? Object.keys(previewFiles).length
-        : 0,
-      hasActiveFiles: Boolean(activeFiles),
-      activeFileCount: activeFiles ? Object.keys(activeFiles).length : 0,
-      demoUrl,
-    });
-  }, [directFiles, previewFiles, activeFiles, demoUrl]);
 
   const { sandpackFiles, sandpackDeps, sandpackActiveFile, hasSourceFiles } =
     useMemo(() => {
@@ -541,7 +570,7 @@ export default function MarketplacePreviewPage() {
           try {
             deps = JSON.parse(content).dependencies || {};
           } catch {
-            debugLog("failed to parse /package.json dependencies", content);
+            traceLog("WARN invalid /package.json in bundle", content);
           }
           continue;
         }
@@ -566,22 +595,92 @@ export default function MarketplacePreviewPage() {
         activeEntry = "/src/App.js";
       }
 
-      const result = {
+      const built = {
         sandpackFiles: mapped,
         sandpackDeps: deps,
         sandpackActiveFile: activeEntry,
         hasSourceFiles: Object.keys(rawFiles).length > 0,
       };
 
-      debugLog("sandpack config built", {
-        hasSourceFiles: result.hasSourceFiles,
-        sandpackActiveFile: result.sandpackActiveFile,
-        sandpackDepsKeys: Object.keys(result.sandpackDeps),
-        mappedFileKeys: Object.keys(result.sandpackFiles),
+      traceLog("6. sandpack mapping result", {
+        rawFilesCount: Object.keys(rawFiles).length,
+        hasSourceFiles: built.hasSourceFiles,
+        hasClientPrefix,
+        appCandidate,
+        sandpackActiveFile: built.sandpackActiveFile,
+        depsCount: Object.keys(built.sandpackDeps).length,
+        mappedKeys: Object.keys(built.sandpackFiles),
       });
 
-      return result;
+      return built;
     }, [activeFiles]);
+
+  const fallbackImages = useMemo(() => {
+    const items = [];
+    const seen = new Set();
+
+    if (Array.isArray(listing?.screenshots)) {
+      const sorted = [...listing.screenshots].sort((a, b) => {
+        const oa = Number.isFinite(Number(a?.order))
+          ? Number(a.order)
+          : Number.MAX_SAFE_INTEGER;
+        const ob = Number.isFinite(Number(b?.order))
+          ? Number(b.order)
+          : Number.MAX_SAFE_INTEGER;
+        return oa - ob;
+      });
+      for (const shot of sorted) {
+        const url =
+          typeof shot === "string"
+            ? shot.trim()
+            : String(shot?.url || "").trim();
+        if (url && !seen.has(url)) {
+          seen.add(url);
+          items.push({
+            url,
+            caption:
+              typeof shot === "object" && shot?.caption
+                ? String(shot.caption).trim()
+                : "",
+          });
+        }
+      }
+    }
+
+    if (listing?.thumbnailUrl && String(listing.thumbnailUrl).trim()) {
+      const thumb = String(listing.thumbnailUrl).trim();
+      if (!seen.has(thumb)) {
+        seen.add(thumb);
+        items.unshift({
+          url: thumb,
+          caption: listing.title || "Preview Thumbnail",
+        });
+      }
+    }
+
+    return items;
+  }, [listing]);
+
+  useEffect(() => {
+    const renderMode =
+      loading && !hasSourceFiles && !demoUrl
+        ? "loading"
+        : demoUrl
+        ? "iframe"
+        : hasSourceFiles
+        ? "sandpack"
+        : fallbackImages.length > 0
+        ? "fallbackImages"
+        : "empty";
+
+    traceLog("7. render branch selected", {
+      renderMode,
+      demoUrl: demoUrl || null,
+      hasSourceFiles,
+      fallbackImagesCount: fallbackImages.length,
+      error: error || null,
+    });
+  }, [loading, hasSourceFiles, demoUrl, fallbackImages.length, error]);
 
   return (
     <div className="min-h-screen h-screen flex flex-col bg-[#06060a] text-white overflow-hidden">
@@ -589,7 +688,7 @@ export default function MarketplacePreviewPage() {
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={() => navigate(-1)}
+            onClick={() => navigate(backTarget)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-xs font-medium text-white/85 cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
@@ -669,14 +768,46 @@ export default function MarketplacePreviewPage() {
               style={{ height: "100%", width: "100%" }}
             />
           </SandpackProvider>
+        ) : fallbackImages.length > 0 ? (
+          <div className="h-full w-full bg-[#06060a] overflow-y-auto p-6">
+            <div className="max-w-4xl mx-auto space-y-4">
+              <div className="text-xs text-white/60">
+                No live demo URL or bundle source files attached—showing saved
+                listing screenshots:
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {fallbackImages.map((img, idx) => (
+                  <figure
+                    key={`${img.url}-${idx}`}
+                    className="rounded-xl overflow-hidden bg-white/[0.03] border border-white/10"
+                  >
+                    <img
+                      src={img.url}
+                      alt={
+                        img.caption ||
+                        `${listing?.title || "Listing"} preview ${idx + 1}`
+                      }
+                      className="w-full h-64 object-cover"
+                    />
+                    {img.caption && (
+                      <figcaption className="px-3 py-2 text-xs text-white/65">
+                        {img.caption}
+                      </figcaption>
+                    )}
+                  </figure>
+                ))}
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="h-full w-full bg-[#06060a] flex flex-col items-center justify-center gap-3 p-6 text-center">
             <p className="text-sm font-medium text-white/85">
-              {error || "No live demo URL or project files available for preview."}
+              {error ||
+                "No live demo URL or project files available for preview."}
             </p>
             <button
               type="button"
-              onClick={() => navigate("/marketplace")}
+              onClick={() => navigate(backTarget)}
               className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer"
             >
               Back to Marketplace

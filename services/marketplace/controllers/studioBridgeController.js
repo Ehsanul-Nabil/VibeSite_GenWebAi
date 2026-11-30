@@ -2,6 +2,7 @@ import fs from "fs";
 import fsp from "fs/promises";
 import path from "path";
 import mongoose from "mongoose";
+import yauzl from "yauzl";
 import {
   MarketplaceListing,
   MarketplaceProjectVersion,
@@ -11,6 +12,29 @@ import {
 const BUNDLE_STORAGE_ROOT =
   process.env.MARKETPLACE_BUNDLE_DIR ||
   path.resolve(process.cwd(), "storage", "marketplace-bundles");
+
+const PREVIEW_IGNORED_SEGMENTS = [
+  "node_modules",
+  ".git",
+  ".next",
+  "dist",
+  "build",
+  ".turbo",
+  "coverage",
+];
+
+const PREVIEW_TEXT_EXTENSIONS = new Set([
+  ".js",
+  ".jsx",
+  ".ts",
+  ".tsx",
+  ".css",
+  ".scss",
+  ".html",
+  ".json",
+  ".md",
+  ".svg",
+]);
 
 function resolveLocalBundlePath(sourceBundleKey) {
   const normalizedKey = String(sourceBundleKey || "").replace(/^\/+/, "");
@@ -26,6 +50,16 @@ function resolveLocalBundlePath(sourceBundleKey) {
     });
   }
   return resolved;
+}
+
+function buildIdOrSlugQuery(rawParam) {
+  const value = String(rawParam || "").trim();
+  if (!value) return null;
+  const normalizedSlug = value.toLowerCase();
+  if (mongoose.Types.ObjectId.isValid(value)) {
+    return { $or: [{ _id: value }, { slug: normalizedSlug }, { slug: value }] };
+  }
+  return { $or: [{ slug: normalizedSlug }, { slug: value }] };
 }
 
 function resolveUserId(user) {
@@ -65,6 +99,84 @@ function buildFallbackDownloadUrl(req, id) {
   return `${baseUrl.replace(/\/$/, "")}/api/marketplace/downloads/${encodeURIComponent(
     String(id)
   )}`;
+}
+
+function extractPreviewFilesFromZip(
+  buffer,
+  maxFiles = 80,
+  maxBytesPerFile = 250_000
+) {
+  return new Promise((resolve, reject) => {
+    yauzl.fromBuffer(buffer, { lazyEntries: true }, (err, zipfile) => {
+      if (err) return reject(err);
+
+      const files = {};
+      let count = 0;
+
+      zipfile.readEntry();
+
+      zipfile.on("entry", (entry) => {
+        if (count >= maxFiles) {
+          zipfile.close();
+          return resolve(files);
+        }
+
+        const rawName = String(entry.fileName || "").replace(/\\/g, "/");
+        if (
+          /\/$/.test(rawName) ||
+          rawName.startsWith("/") ||
+          rawName.includes("..")
+        ) {
+          zipfile.readEntry();
+          return;
+        }
+
+        const segments = rawName.split("/").filter(Boolean);
+        if (segments.some((seg) => PREVIEW_IGNORED_SEGMENTS.includes(seg))) {
+          zipfile.readEntry();
+          return;
+        }
+
+        const ext = path.posix.extname(rawName).toLowerCase();
+        const size = Number(entry.uncompressedSize) || 0;
+        if (!PREVIEW_TEXT_EXTENSIONS.has(ext) || size > maxBytesPerFile) {
+          zipfile.readEntry();
+          return;
+        }
+
+        zipfile.openReadStream(entry, (streamErr, readStream) => {
+          if (streamErr) {
+            zipfile.readEntry();
+            return;
+          }
+
+          const chunks = [];
+          let totalRead = 0;
+
+          readStream.on("data", (chunk) => {
+            totalRead += chunk.length;
+            if (totalRead <= maxBytesPerFile) {
+              chunks.push(chunk);
+            }
+          });
+
+          readStream.on("end", () => {
+            if (totalRead <= maxBytesPerFile) {
+              const normalizedPath = `/${segments.join("/")}`;
+              files[normalizedPath] = Buffer.concat(chunks).toString("utf8");
+              count += 1;
+            }
+            zipfile.readEntry();
+          });
+
+          readStream.on("error", () => zipfile.readEntry());
+        });
+      });
+
+      zipfile.on("end", () => resolve(files));
+      zipfile.on("error", reject);
+    });
+  });
 }
 
 async function resolveAuthorizedBundle({ id, user }) {
@@ -285,6 +397,69 @@ async function importBundleIntoProjectService({
     studioProjectId: String(studioProjectId),
     redirectUrl: `/project/${studioProjectId}`,
   };
+}
+
+// GET /listings/:slug/preview-files — Unpack safe source files for Sandpack preview
+export async function getListingPreviewFiles(req, res, next) {
+  try {
+    const rawIdOrSlug = String(req.params.slug || req.params.id || "").trim();
+    const lookupQuery = buildIdOrSlugQuery(rawIdOrSlug);
+    if (!lookupQuery) {
+      return res.status(400).json({
+        success: false,
+        error: { code: "INVALID_SLUG", message: "Listing slug or ID is required" },
+      });
+    }
+
+    const listing = await MarketplaceListing.findOne(lookupQuery).lean();
+    if (!listing) {
+      return res.status(404).json({
+        success: false,
+        error: { code: "NOT_FOUND", message: "Marketplace listing not found" },
+      });
+    }
+
+    const userId = resolveUserId(req.user);
+    const isOwner = Boolean(
+      userId && String(listing.sellerId) === String(userId)
+    );
+    const isAdmin = String(req.user?.role || "").toLowerCase() === "admin";
+
+    if (listing.status !== "approved" && !isOwner && !isAdmin) {
+      return res.status(404).json({
+        success: false,
+        error: { code: "NOT_FOUND", message: "Marketplace listing not found" },
+      });
+    }
+
+    const version = listing.activeVersionId
+      ? await MarketplaceProjectVersion.findById(listing.activeVersionId)
+          .select("+sourceBundleKey")
+          .lean()
+      : await MarketplaceProjectVersion.findOne({ listingId: listing._id })
+          .sort({ createdAt: -1 })
+          .select("+sourceBundleKey")
+          .lean();
+
+    if (!version?.sourceBundleKey) {
+      return res.json({ success: true, files: {} });
+    }
+
+    const bundlePath = resolveLocalBundlePath(version.sourceBundleKey);
+    const zipBuffer = await fsp.readFile(bundlePath);
+    const files = await extractPreviewFilesFromZip(zipBuffer);
+
+    return res.json({
+      success: true,
+      files,
+      version: version.version,
+    });
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return res.json({ success: true, files: {} });
+    }
+    return next(err);
+  }
 }
 
 // GET /downloads/:id — Authorized source bundle download (by purchaseId or listingId)
