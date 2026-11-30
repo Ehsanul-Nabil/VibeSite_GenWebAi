@@ -112,6 +112,8 @@ export async function chatWithMarketplaceRag(req, res) {
   }
 }
 
+
+
 export async function resumeMarketplaceRag(req, res) {
   try {
     const threadId = String(req.body?.threadId || "").trim();

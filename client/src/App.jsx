@@ -92,6 +92,7 @@ import WorkspaceIDE from './pages/WorkspaceIDE';
 import CreateProject from './pages/CreateProject';
 import MarketplaceCheckoutPage from './pages/marketplace/MarketplaceCheckoutPage';
 import PublishedProject from './pages/PublishedProject';
+import MarketplacePreviewPage from './pages/marketplace/MarketplacePreviewPage';
 
 const App = () => {
   return (
@@ -114,6 +115,7 @@ const App = () => {
           <Route path="/marketplace/checkout/:idOrSlug" element={<MarketplaceCheckoutPage />} />
           <Route path="/marketplace/listings/:idOrSlug" element={<ListingDetailPage />} />
           <Route path="/marketplace/:id" element={<ListingDetailPage />} />
+          <Route path="/marketplace/preview/:idOrSlug" element={<MarketplacePreviewPage />} />
 
           <Route path="/pricing" element={<Pricing />} />
 
