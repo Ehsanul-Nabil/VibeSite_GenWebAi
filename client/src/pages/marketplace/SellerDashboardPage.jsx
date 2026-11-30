@@ -11,10 +11,12 @@ import {
   ShieldCheck,
   AlertTriangle,
   Images,
+  Eye,
 } from "lucide-react";
 import { useMarketplace } from "../../context/MarketplaceContext";
 import MarketplaceLayout from "../../components/MarketplaceLayout";
 import ScreenshotManagerModal from "./ScreenshotManagerModal";
+import FullReviewReport from "../../components/FullReviewReport";
 
 function getStudioPermissionBadge(item) {
   if (!item) {
@@ -97,6 +99,7 @@ function getSellerReviewDetails(item) {
   const permissionBadge = getStudioPermissionBadge(item);
 
   return {
+    ai,
     accuracy,
     correctionRate,
     moderationDecision: ai.moderationDecision || null,
@@ -149,6 +152,18 @@ export default function SellerDashboardPage() {
       ...prev,
       [listingId]: !prev[listingId],
     }));
+  };
+
+  const handleOpenPreview = (item) => {
+    const target = item.slug || item._id;
+    const demoParam = item.demoUrl
+      ? `?demoUrl=${encodeURIComponent(item.demoUrl)}`
+      : "";
+    window.open(
+      `/marketplace/preview/${encodeURIComponent(target)}${demoParam}`,
+      "_blank",
+      "noopener,noreferrer"
+    );
   };
 
   const handleSaveScreenshots = async (listingId, nextScreenshots) => {
@@ -281,19 +296,21 @@ export default function SellerDashboardPage() {
 
           {/* Status Filter */}
           <div className="flex flex-wrap gap-2">
-            {["", "draft", "pending_approval", "approved", "rejected"].map((st) => (
-              <button
-                key={st || "all"}
-                onClick={() => setStatusFilter(st)}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium capitalize cursor-pointer ${
-                  statusFilter === st
-                    ? "bg-indigo-600 text-white"
-                    : "bg-white/10 text-white/70 hover:bg-white/15"
-                }`}
-              >
-                {st ? st.replace("_", " ") : "All"}
-              </button>
-            ))}
+            {["", "draft", "pending_approval", "approved", "rejected"].map(
+              (st) => (
+                <button
+                  key={st || "all"}
+                  onClick={() => setStatusFilter(st)}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium capitalize cursor-pointer ${
+                    statusFilter === st
+                      ? "bg-indigo-600 text-white"
+                      : "bg-white/10 text-white/70 hover:bg-white/15"
+                  }`}
+                >
+                  {st ? st.replace("_", " ") : "All"}
+                </button>
+              )
+            )}
           </div>
 
           {notice && (
@@ -327,6 +344,18 @@ export default function SellerDashboardPage() {
                 const shotCount = Array.isArray(item.screenshots)
                   ? item.screenshots.length
                   : 0;
+                const activeVer =
+                  item.activeVersionId &&
+                  typeof item.activeVersionId === "object"
+                    ? item.activeVersionId
+                    : null;
+                const flaggedFiles = Array.isArray(
+                  activeVer?.archiveManifest?.flaggedFiles
+                )
+                  ? activeVer.archiveManifest.flaggedFiles
+                  : Array.isArray(activeVer?.flaggedFiles)
+                  ? activeVer.flaggedFiles
+                  : [];
 
                 return (
                   <div
@@ -389,7 +418,8 @@ export default function SellerDashboardPage() {
                                 )}
                                 {details.accuracy !== null && (
                                   <span>
-                                    Accuracy: <strong>{details.accuracy}%</strong>
+                                    Accuracy:{" "}
+                                    <strong>{details.accuracy}%</strong>
                                   </span>
                                 )}
                                 {details.correctionRate !== null && (
@@ -414,9 +444,11 @@ export default function SellerDashboardPage() {
                                   Required Corrections:
                                 </div>
                                 <ul className="list-disc pl-5 space-y-1 text-amber-100/90">
-                                  {details.requiredCorrections.map((reqItem, idx) => (
-                                    <li key={idx}>{reqItem}</li>
-                                  ))}
+                                  {details.requiredCorrections.map(
+                                    (reqItem, idx) => (
+                                      <li key={idx}>{reqItem}</li>
+                                    )
+                                  )}
                                 </ul>
                               </div>
                             )}
@@ -449,8 +481,11 @@ export default function SellerDashboardPage() {
                                         <div className="font-semibold text-white">
                                           {rec.title}{" "}
                                           <span className="font-normal text-indigo-200">
-                                            [{rec.priority || rec.severity || "Medium"} •{" "}
-                                            {rec.category || "General"} •{" "}
+                                            [
+                                            {rec.priority ||
+                                              rec.severity ||
+                                              "Medium"}{" "}
+                                            • {rec.category || "General"} •{" "}
                                             {rec.complexity || "Medium"}]
                                           </span>
                                         </div>
@@ -485,15 +520,17 @@ export default function SellerDashboardPage() {
                                     </>
                                   ) : (
                                     <>
-                                      <ChevronDown className="w-3.5 h-3.5" /> View
-                                      Full Review Report
+                                      <ChevronDown className="w-3.5 h-3.5" />{" "}
+                                      View Full Review Report
                                     </>
                                   )}
                                 </button>
                                 {isReportExpanded && (
-                                  <pre className="mt-2 p-3 rounded-lg bg-black/50 border border-white/10 text-white/80 whitespace-pre-wrap font-sans overflow-x-auto max-h-96 overflow-y-auto">
-                                    {details.fullReport}
-                                  </pre>
+                                  <FullReviewReport
+                                    report={details.fullReport}
+                                    ai={details.ai}
+                                    flaggedFiles={flaggedFiles}
+                                  />
                                 )}
                               </div>
                             )}
@@ -502,6 +539,15 @@ export default function SellerDashboardPage() {
                       </div>
 
                       <div className="flex flex-wrap sm:flex-col items-stretch sm:items-end gap-2 self-start">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPreview(item)}
+                          className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-medium text-white cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Live Preview</span>
+                        </button>
+
                         <button
                           type="button"
                           disabled={isBusy}
@@ -522,8 +568,8 @@ export default function SellerDashboardPage() {
                             onClick={() => handleResubmit(item._id)}
                             className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold cursor-pointer"
                           >
-                            <Send className="w-3.5 h-3.5" /> Submit for AI & Admin
-                            Review
+                            <Send className="w-3.5 h-3.5" /> Submit for AI &
+                            Admin Review
                           </button>
                         )}
                       </div>
