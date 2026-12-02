@@ -17,7 +17,7 @@ import "xterm/css/xterm.css";
 const EXECUTOR_API_URL =
   import.meta.env.VITE_EXECUTOR_URL || "http://localhost:3000/api/executor";
 const EXECUTOR_SOCKET_URL =
-  import.meta.env.VITE_SOCKET_URL || "http://localhost:3000";
+  import.meta.env.VITE_SERVER_URL || "http://localhost:3000";
 
 function normalizeTerminalInput(text = "") {
   return String(text).replace(/\r\n/g, "\r").replace(/\n/g, "\r");
