@@ -10,7 +10,8 @@ import {
   Server,
 } from "lucide-react";
 import api from "../../api/api";
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:4002";
+// const API_URL = import.meta.env.VITE_PROJECT_URL || "http://localhost:4002";
+const API_URL = import.meta.env.VITE_PROJECT_URL ;
 
 export default function DatabasePanel({ projectId, token }) {
   const [config, setConfig] = useState(null);
