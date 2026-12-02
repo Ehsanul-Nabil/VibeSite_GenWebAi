@@ -23,6 +23,10 @@ app.use(
 );
 app.use(cookieParser());
 
+app.get("/health", (_req, res) => {
+  res.status(200).json({ ok: true, service: "agentAi" });
+});
+
 app.use("/api/agent", agentRouter);
 app.use("/api/chat", chatRouter);
 app.use("/api/integrations", integrationRouter);

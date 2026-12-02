@@ -8,6 +8,8 @@ export function requireRole(...allowedRoles) {
       });
     }
 
+    console.log(req.user)
+  
     const role = String(req.user.role || "user").toLowerCase();
     if (!allowed.includes(role)) {
       return res.status(403).json({
