@@ -169,7 +169,7 @@ export async function verifyLoginOtp(req, res) {
             return res.status(404).json({ error: "User not found" })
         }
 
-        const role = user.role || "user"
+        const role = user.role || "us"
 
         // Set session cookie / JWT
         setSessionCookie(res, {
@@ -294,6 +294,7 @@ export async function me(req, res){
     }
 
     const user = await User.findById(req.user.userId).select("-password");
+    console.log(user)
     if(!user){
         res.status(404).json({ error: "User not found" });
         return;
