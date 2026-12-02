@@ -1,3 +1,4 @@
+
 import dotenv from "dotenv";
 dotenv.config();
 import { ChatGroq } from "@langchain/groq";
@@ -739,7 +740,6 @@ export const createAgentGraph = async (agent, userId, hasKnowledgeDocs = false) 
       })
     );
   }
-
   console.log("Final Tools That can be used by AI ",finalTools.map((t) => t.name))
   const llmWithTools = llm.bindTools(finalTools);
 
