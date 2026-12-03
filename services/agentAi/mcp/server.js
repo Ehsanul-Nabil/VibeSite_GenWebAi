@@ -403,6 +403,75 @@ server.registerTool(
   }
 );
 
+// Read Email
+server.registerTool(
+  "read_email",
+  {
+    description:
+      "Read the full body text of a specific Gmail message using its messageId (obtained from list_emails).",
+    inputSchema: z.object({
+      userId: z.string(),
+      messageId: z.string().min(1),
+    }),
+  },
+  async ({ userId, messageId }) => {
+    try {
+      const gmail = await getGmailClientForUser(userId); // use your existing Gmail client helper
+      const res = await gmail.users.messages.get({
+        userId: "me",
+        id: messageId,
+        format: "full",
+      });
+
+      const extractBody = (payload) => {
+        if (!payload) return "";
+        if (payload.body?.data) {
+          return Buffer.from(payload.body.data, "base64url").toString("utf-8");
+        }
+        if (Array.isArray(payload.parts)) {
+          const textPart = payload.parts.find((p) => p.mimeType === "text/plain");
+          if (textPart?.body?.data) {
+            return Buffer.from(textPart.body.data, "base64url").toString("utf-8");
+          }
+          for (const part of payload.parts) {
+            const nested = extractBody(part);
+            if (nested) return nested;
+          }
+        }
+        return "";
+      };
+
+      const fullBody =
+        extractBody(res.data.payload).trim() || res.data.snippet || "";
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              success: true,
+              id: res.data.id,
+              threadId: res.data.threadId,
+              snippet: res.data.snippet,
+              body: fullBody.slice(0, 8000),
+            }),
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Failed to read email: ${error?.message || error}`,
+          },
+        ],
+      };
+    }
+  }
+);
+
 //List Calendar Event
 server.registerTool(
   "list_calender_events",

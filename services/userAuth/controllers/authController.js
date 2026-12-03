@@ -2,7 +2,6 @@
 import { User } from "../models/User.js";
 import jwt from 'jsonwebtoken';
 import {redisClient as redis} from '../config/redis.js' // or redisClient according to your export
-import nodemailer from 'nodemailer'
 import crypto from 'crypto'
 import { sendVerificationEmail } from '../utils/sendEmail.js'
 import { sendOtpEmail } from "../utils/sendOTP.js";
@@ -50,7 +49,8 @@ export async function register(req, res) {
         const token = crypto.randomBytes(32).toString('hex')
 
         // 3. Store in Redis for 24 hours (86400 seconds)
-        await redis.set(`verify:${token}`, trimmedEmail, "EX", 86400)
+        // await redis.set(`verify:${token}`, trimmedEmail, "EX", 86400)
+        await redis.set(`verify:${token}`, trimmedEmail, { EX: 86400 });
 
         // 4. Send verification email link
         await sendVerificationEmail(trimmedEmail, token)
@@ -106,7 +106,7 @@ export async function verifyEmail(req, res) {
 }
 
 export async function sendLoginOtp(req, res) {
-    console.log('dfkjlkfjkljdfioufiofjijj')
+    // console.log('dfkjlkfjkljdfioufiofjijj')
   try {
     const { email, password } = req.body
 
@@ -117,6 +117,12 @@ export async function sendLoginOtp(req, res) {
     const trimmedEmail = email.toLowerCase().trim()
     const user = await User.findOne({ email: trimmedEmail })
 
+    if (!user.active) {
+      return res.status(403).json({
+        error: "Please verify your email to activate your account before resetting your password.",
+      });
+    }
+
     if (!user || !(await user.comparePassword(password))) {
       return res.status(401).json({ error: "Invalid email or password" })
     }
@@ -125,7 +131,8 @@ export async function sendLoginOtp(req, res) {
     const otp = Math.floor(100000 + Math.random() * 900000).toString()
 
     // Store OTP in Redis for 300 seconds (5 mins)
-    await redis.set(`otp:${trimmedEmail}`, otp, "EX", 300)
+    // await redis.set(`otp:${trimmedEmail}`, otp, "EX", 300)
+    await redis.set(`otp:${trimmedEmail}`, otp, { EX: 300 });
 
     // Send email to user
     await sendOtpEmail(trimmedEmail, otp)
@@ -178,16 +185,18 @@ export async function verifyLoginOtp(req, res) {
             role,
         })
 
-        return res.json({
-            success: true,
-            user: {
-                _id: user._id,
-                name: user.name,
-                email: user.email,
-                role,
-                credits: user.credits
-            }
-        })
+       return res.json({
+        success: true,
+        user: {
+            _id: user._id,
+            name: user.name,
+            email: user.email,
+            role,
+            avatar: user.avatar || "",
+            credits: user.credits,
+            plan: user.plan,
+        }
+        });
     } catch (error) {
         console.error("verifyLoginOtp Error:", error)
         return res.status(500).json({ error: "OTP verification failed" })
@@ -300,4 +309,204 @@ export async function me(req, res){
         return;
     }
     res.json({user})
+}
+
+
+
+
+// Add to authController.js
+
+const STRONG_PASSWORD_REGEX =
+  /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
+
+const isStrongPassword = (password) =>
+  typeof password === "string" && STRONG_PASSWORD_REGEX.test(password);
+
+// 1. Update username and/or Cloudinary avatar URL (authenticated)
+export async function updateProfile(req, res) {
+  try {
+    if (!req.user?.userId) {
+      return res.status(401).json({ error: "Not authenticated" });
+    }
+
+    const { name, avatar } = req.body;
+    const user = await User.findById(req.user.userId);
+
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    if (name !== undefined) {
+      const trimmedName = String(name).trim();
+      if (trimmedName.length < 2) {
+        return res.status(400).json({ error: "Name must be at least 2 characters" });
+      }
+      user.name = trimmedName;
+    }
+
+    if (avatar !== undefined) {
+      const trimmedAvatar = String(avatar).trim();
+      if (trimmedAvatar && !trimmedAvatar.startsWith("https://")) {
+        return res.status(400).json({ error: "Avatar must be a valid HTTPS URL" });
+      }
+      user.avatar = trimmedAvatar;
+    }
+
+    await user.save();
+
+    return res.json({
+      success: true,
+      user: {
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        avatar: user.avatar,
+        credits: user.credits,
+        plan: user.plan,
+      },
+    });
+  } catch (error) {
+    console.error("updateProfile Error:", error);
+    return res.status(500).json({ error: "Failed to update profile" });
+  }
+}
+
+// 2. Change password while logged in (authenticated)
+export async function changePassword(req, res) {
+  try {
+    if (!req.user?.userId) {
+      return res.status(401).json({ error: "Not authenticated" });
+    }
+
+    const { currentPassword, newPassword, confirmPassword } = req.body;
+
+    if (!newPassword || !confirmPassword) {
+      return res.status(400).json({ error: "New password and confirm password are required" });
+    }
+
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({ error: "New password and confirm password do not match" });
+    }
+
+    if (!isStrongPassword(newPassword)) {
+      return res.status(400).json({
+        error:
+          "Password must be at least 8 characters and include uppercase, lowercase, number, and special character",
+      });
+    }
+
+    const user = await User.findById(req.user.userId);
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    // If user already has a password, verify currentPassword
+    if (user.password) {
+      if (!currentPassword) {
+        return res.status(400).json({ error: "Current password is required" });
+      }
+      const isMatch = await user.comparePassword(currentPassword);
+      if (!isMatch) {
+        return res.status(401).json({ error: "Current password is incorrect" });
+      }
+      if (currentPassword === newPassword) {
+        return res.status(400).json({ error: "New password must be different from current password" });
+      }
+    }
+
+    user.password = newPassword;
+    await user.save(); // UserSchema pre('save') hashes password
+
+    return res.json({
+      success: true,
+      message: "Password updated successfully",
+    });
+  } catch (error) {
+    console.error("changePassword Error:", error);
+    return res.status(500).json({ error: "Failed to update password" });
+  }
+}
+
+// 3. Send password reset OTP to email (unauthenticated / forgot password)
+export async function sendResetPasswordOtp(req, res) {
+  try {
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ error: "Email is required" });
+    }
+
+    const trimmedEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: trimmedEmail });
+
+    if (!user) {
+      return res.status(404).json({ error: "No account found with this email" });
+    }
+
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // await redis.set(`reset-otp:${trimmedEmail}`, otp, "EX", 300);
+    await redis.set(`reset-otp:${trimmedEmail}`, otp, { EX: 300 });
+    await sendOtpEmail(trimmedEmail, otp);
+
+    return res.json({
+      success: true,
+      message: "Password reset OTP sent to your email",
+    });
+  } catch (error) {
+    console.error("sendResetPasswordOtp Error:", error);
+    return res.status(500).json({ error: "Failed to send password reset OTP" });
+  }
+}
+
+// 4. Verify OTP & reset password (unauthenticated / forgot password)
+export async function resetPassword(req, res) {
+  try {
+    const { email, otp, newPassword, confirmPassword } = req.body;
+
+    if (!email || !otp || !newPassword || !confirmPassword) {
+      return res.status(400).json({
+        error: "Email, OTP, new password, and confirm password are required",
+      });
+    }
+
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({ error: "Passwords do not match" });
+    }
+
+    if (!isStrongPassword(newPassword)) {
+      return res.status(400).json({
+        error:
+          "Password must be at least 8 characters and include uppercase, lowercase, number, and special character",
+      });
+    }
+
+    const trimmedEmail = email.toLowerCase().trim();
+    const cachedOtp = await redis.get(`reset-otp:${trimmedEmail}`);
+
+    if (!cachedOtp) {
+      return res.status(400).json({ error: "Reset OTP has expired or is invalid" });
+    }
+
+    if (cachedOtp !== otp.toString().trim()) {
+      return res.status(400).json({ error: "Incorrect OTP code" });
+    }
+
+    const user = await User.findOne({ email: trimmedEmail });
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    user.password = newPassword;
+    await user.save();
+    await redis.del(`reset-otp:${trimmedEmail}`);
+
+    return res.json({
+      success: true,
+      message: "Password reset successful. You can now log in with your new password.",
+    });
+  } catch (error) {
+    console.error("resetPassword Error:", error);
+    return res.status(500).json({ error: "Failed to reset password" });
+  }
 }

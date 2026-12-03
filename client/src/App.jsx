@@ -1,6 +1,3 @@
-
-
-
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
 import { MarketplaceProvider } from './context/MarketplaceContext';
@@ -30,6 +27,7 @@ import CreateProject from './pages/CreateProject';
 import MarketplaceCheckoutPage from './pages/marketplace/MarketplaceCheckoutPage';
 import PublishedProject from './pages/PublishedProject';
 import MarketplacePreviewPage from './pages/marketplace/MarketplacePreviewPage';
+import Profile from './pages/Profile';
 
 const App = () => {
   return (
@@ -40,8 +38,8 @@ const App = () => {
 
         {/* Protected Routes */}
         <Route element={<AuthLayout />}>
-          {/* <Route path="/generate" element={<Generate />} /> */}
           <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/profile" element={<Profile />} />
 
           {/* Marketplace Routes */}
           <Route path="/marketplace" element={<MarketplaceHome />} />
