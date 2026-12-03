@@ -19,6 +19,7 @@ import { validateAndFixCode, validateRevisionContent } from "./codeValidator.js"
 // --- 1. LangChain OpenRouter Client ---
 const MODEL = process.env.OPENROUTER_MODEL || "nvidia/nemotron-3.5-lightning:free";
 const MAX_CONCURRENCY = parseInt(process.env.AI_MAX_CONCURRENCY || "2", 10);
+const MAX_PROMPT_CODE_CHARS = 15_000;
 
 const llm = new ChatOpenAI({
   model: MODEL,
@@ -943,11 +944,86 @@ export async function resumeIncompleteProject({
   };
 }
 
+function stripExtraOperationFields(op) {
+  if (!op || typeof op !== "object") return op;
+  const { isBlock, ...cleanOp } = op;
+  return cleanOp;
+}
+
+function extractOperationsFallback(rawText = "") {
+  if (!rawText || typeof rawText !== "string") return null;
+
+  const opsMatch = rawText.match(/"operations"\s*:\s*\[([\s\S]*)/);
+  if (!opsMatch) return null;
+
+  const tail = opsMatch[1];
+  const recovered = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < tail.length; i++) {
+    const ch = tail[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        const rawCandidate = tail.slice(start, i + 1);
+        const candidates = [
+          rawCandidate,
+          sanitizeJsonLikeText(rawCandidate),
+          escapeControlCharsInStrings(rawCandidate.replace(/,\s*([}\]])/g, "$1")),
+        ];
+
+        for (const candidate of candidates) {
+          try {
+            const parsedOp = JSON.parse(candidate);
+            if (parsedOp && typeof parsedOp === "object" && parsedOp.path) {
+              recovered.push(stripExtraOperationFields(parsedOp));
+              break;
+            }
+          } catch {
+            // Try next candidate format
+          }
+        }
+
+        start = -1;
+      }
+    }
+  }
+
+  if (recovered.length === 0) return null;
+
+  const descMatch = rawText.match(/"description"\s*:\s*"((?:\\.|[^"\\])*)"?/);
+  const description = descMatch
+    ? descMatch[1].replace(/\\n/g, "\n").replace(/\\"/g, '"')
+    : "Applied recovered revision operations";
+
+  return { description, operations: recovered };
+}
+
 export async function reviseProject(
   prompt,
-  manifest,
-  relevantFiles,
-  recentMessages,
+  manifest = [],
+  relevantFiles = {},
+  recentMessages = [],
   callbacks = {}
 ) {
   throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
@@ -961,14 +1037,46 @@ export async function reviseProject(
   }
   contextParts.push("```");
 
-  if (Object.keys(relevantFiles).length > 0) {
+  const fileEntries = Object.entries(relevantFiles || {});
+  if (fileEntries.length > 0) {
+    // Prioritize files referenced in the prompt first
+    const promptLower = String(prompt || "").toLowerCase();
+    const sortedEntries = [...fileEntries].sort(([pathA], [pathB]) => {
+      const aMatch =
+        promptLower.includes(pathA.toLowerCase()) ||
+        promptLower.includes((pathA.split("/").pop() || "").toLowerCase());
+      const bMatch =
+        promptLower.includes(pathB.toLowerCase()) ||
+        promptLower.includes((pathB.split("/").pop() || "").toLowerCase());
+      if (aMatch && !bMatch) return -1;
+      if (!aMatch && bMatch) return 1;
+      return 0;
+    });
+
+    let usedChars = 0;
+    let includedCount = 0;
+    let omittedCount = 0;
+
     contextParts.push("\n## File Contents (for reference)");
-    for (const [path, content] of Object.entries(relevantFiles)) {
-      contextParts.push(`\n### ${path}\n\`\`\`\n${content}\n\`\`\``);
+    for (const [path, content] of sortedEntries) {
+      const strContent = typeof content === "string" ? content : "";
+      if (usedChars + strContent.length > MAX_PROMPT_CODE_CHARS && includedCount > 0) {
+        omittedCount++;
+        continue;
+      }
+      contextParts.push(`\n### ${path}\n\`\`\`\n${strContent}\n\`\`\``);
+      usedChars += strContent.length;
+      includedCount++;
+    }
+
+    if (omittedCount > 0) {
+      contextParts.push(
+        `\n*(${omittedCount} additional file(s) omitted from inline contents to stay within context budget—see manifest above.)*`
+      );
     }
   }
 
-  if (recentMessages.length > 0) {
+  if (Array.isArray(recentMessages) && recentMessages.length > 0) {
     contextParts.push("\n## Recent Conversation");
     for (const msg of recentMessages.slice(-3)) {
       contextParts.push(`${msg.role}: ${msg.content}`);
@@ -976,7 +1084,7 @@ export async function reviseProject(
   }
 
   contextParts.push(
-    `\n## Revision Request\n${prompt}\n\nKeep each "replace" or "content" snippet concise and properly JSON-escaped.`
+    `\n## Revision Request\n${prompt}\n\nReturn concise, targeted "operations" (prefer small "search"/"replace" patches over rewriting whole files) and properly JSON-escape all strings.`
   );
 
   console.log("[LangChain] Streaming project revision...");
@@ -1005,9 +1113,56 @@ export async function reviseProject(
 
   throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
 
-  const rawText = extractTextContent({ content: streamedRaw });
+  let rawText = extractTextContent({ content: streamedRaw });
+
+  // Fallback to non-streaming invoke if the stream returned empty text
+  if (!rawText || !rawText.trim()) {
+    console.warn("[Revise] Stream returned empty text; falling back to llm.invoke...");
+    const invokeController = new AbortController();
+    const onParentAbort = () => invokeController.abort();
+    callbacks?.signal?.addEventListener("abort", onParentAbort, { once: true });
+    const timer = setTimeout(() => invokeController.abort(), 90_000);
+
+    try {
+      const invoked = await llm.invoke(messages, {
+        signal: invokeController.signal,
+      });
+      throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
+      rawText = extractTextContent(invoked);
+      console.log("[Revise] llm.invoke returned chars:", rawText.length);
+    } catch (invokeErr) {
+      throwIfAborted(callbacks?.signal, callbacks?.isCancelled);
+      console.error(
+        "[Revise] llm.invoke fallback failed/timed out:",
+        invokeErr?.message || invokeErr
+      );
+    } finally {
+      clearTimeout(timer);
+      callbacks?.signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  if (!rawText || !rawText.trim()) {
+    throw new Error(
+      "Revision model returned an empty response or timed out before generating output."
+    );
+  }
+
   const repaired = repairTruncatedJson(rawText);
   const validated = repaired ? RevisionResultSchema.safeParse(repaired) : null;
+
+  if (!validated?.success && !(repaired && Array.isArray(repaired.operations))) {
+    console.error(
+      "[Revise Parse Debug] rawLen:",
+      rawText?.length,
+      "repairedNull:",
+      !repaired,
+      "zodErr:",
+      validated?.error?.issues?.[0]
+    );
+    console.error("[Revise Parse Debug] rawHead:", rawText?.slice(0, 300));
+    console.error("[Revise Parse Debug] rawTail:", rawText?.slice(-300));
+  }
 
   let rawParsed;
   if (validated?.success) {
@@ -1018,13 +1173,20 @@ export async function reviseProject(
       operations: repaired.operations,
     };
   } else {
-    throw new Error("Revision model returned invalid or truncated output");
+    const rescued = extractOperationsFallback(rawText);
+    if (rescued) {
+      rawParsed = rescued;
+    } else {
+      console.error("[Revise Parse Failure] Length:", rawText?.length, "Tail:", rawText?.slice(-400));
+      throw new Error("Revision model returned invalid or truncated output");
+    }
   }
 
   if (rawParsed && Array.isArray(rawParsed.operations)) {
     rawParsed.operations = await Promise.all(
       rawParsed.operations.map(async (op) => {
         if (!op || typeof op !== "object") return op;
+        op = stripExtraOperationFields(op);
 
         let opStr = String(op.op || "").trim().toLowerCase();
         if (["create", "add", "new"].includes(opStr)) op.op = "create";
@@ -1232,16 +1394,30 @@ ${fullCode}
   let lastError = null;
 
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const response = await llm.invoke([
-      new SystemMessage(
-        attempt === 1
-          ? baseSystem
-          : `${baseSystem}\nIMPORTANT: Your previous response was truncated or had invalid JSON escaping. Ensure all quotes inside strings are escaped as \\" and newlines as \\n, and include the entire file.`
-      ),
-      new HumanMessage(baseUser),
-    ]);
+    const inlineController = new AbortController();
+    const timer = setTimeout(() => inlineController.abort(), 45_000);
+    let rawText = "";
 
-    const rawText = extractTextContent(response);
+    try {
+      const response = await llm.invoke(
+        [
+          new SystemMessage(
+            attempt === 1
+              ? baseSystem
+              : `${baseSystem}\nIMPORTANT: Your previous response was truncated or had invalid JSON escaping. Ensure all quotes inside strings are escaped as \\" and newlines as \\n, and include the entire file.`
+          ),
+          new HumanMessage(baseUser),
+        ],
+        { signal: inlineController.signal }
+      );
+      rawText = extractTextContent(response);
+    } catch (err) {
+      lastError = err;
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+
     const payload = extractInlineEditPayload(rawText);
 
     if (
