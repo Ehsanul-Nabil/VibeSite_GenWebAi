@@ -1,5 +1,7 @@
 
-// import React, { useEffect, useRef, useState } from "react";
+
+
+// import React, { useCallback, useEffect, useRef, useState } from "react";
 // import { useParams, useNavigate } from "react-router-dom";
 // import toast from "react-hot-toast";
 // import { Loader2, Check, Copy, ExternalLink, Globe, X } from "lucide-react";
@@ -27,12 +29,26 @@
 //   "testing",
 //   "revising",
 // ];
+// const STALE_GENERATION_MS = 2 * 60 * 1000;
+// const AUTO_SAVE_DELAY_MS = 3000;
+
+// function normalizeFilePath(filePath) {
+//   if (!filePath || typeof filePath !== "string") return "";
+//   const trimmed = filePath.trim();
+//   if (!trimmed) return "";
+//   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+// }
 
 // export default function WorkspaceIDE() {
 //   const { id: projectId } = useParams();
 //   const navigate = useNavigate();
 //   const syncTimerRef = useRef(null);
+//   const autoSaveTimerRef = useRef(null);
+//   const latestFilesRef = useRef({});
+//   const hasUnsavedChangesRef = useRef(false);
+//   const isSavingRef = useRef(false);
 //   const manualTabPickRef = useRef(false);
+//   const lastActivityRef = useRef(Date.now());
 
 //   const [project, setProject] = useState(null);
 //   const [files, setFiles] = useState({});
@@ -40,10 +56,11 @@
 //   const [activeFile, setActiveFile] = useState("/client/App.js");
 //   const [centerTab, setCenterTab] = useState("preview");
 //   const [showTerminal, setShowTerminal] = useState(true);
-//   const [saving, setSaving] = useState(false);
+//   const [autoSaveState, setAutoSaveState] = useState("idle"); // "idle" | "dirty" | "saving" | "saved"
 //   const [exportingZip, setExportingZip] = useState(false);
 //   const [publishing, setPublishing] = useState(false);
 //   const [sendingChat, setSendingChat] = useState(false);
+//   const [stoppingGeneration, setStoppingGeneration] = useState(false);
 
 //   const [publishedUrl, setPublishedUrl] = useState("");
 //   const [showPublishModal, setShowPublishModal] = useState(false);
@@ -52,29 +69,110 @@
 //   const isStreamingStatus = Boolean(
 //     project && ACTIVE_STREAM_STATUSES.includes(project.status)
 //   );
+//   const isStreamingRef = useRef(isStreamingStatus);
+//   isStreamingRef.current = isStreamingStatus;
+//   latestFilesRef.current = files;
+
+//   const markActivity = () => {
+//     lastActivityRef.current = Date.now();
+//   };
+
+//   const focusGeneratedFile = useCallback((rawPath) => {
+//     const cleanPath = normalizeFilePath(rawPath);
+//     if (!cleanPath) return;
+
+//     setOpenTabs((prev) => (prev.includes(cleanPath) ? prev : [...prev, cleanPath]));
+
+//     if (!manualTabPickRef.current) {
+//       setActiveFile((prevActive) => (prevActive === cleanPath ? prevActive : cleanPath));
+//       setCenterTab("code");
+//     }
+//   }, []);
 
 //   // Debounced sync: Code Editor -> Executor Sandbox Disk
-//   const syncFilesToSandbox = (nextFiles) => {
-//     clearTimeout(syncTimerRef.current);
-//     syncTimerRef.current = setTimeout(() => {
-//       api
-//         .post(`${EXECUTOR_URL}/sandboxes/${projectId}/sync`, { files: nextFiles })
+//   const syncFilesToSandbox = useCallback(
+//     (nextFiles) => {
+//       if (!projectId) return;
+//       clearTimeout(syncTimerRef.current);
+//       syncTimerRef.current = setTimeout(() => {
+//         api
+//           .post(`${EXECUTOR_URL}/sandboxes/${projectId}/sync`, { files: nextFiles })
+//           .catch(() => {});
+//       }, 800);
+//     },
+//     [projectId]
+//   );
+
+//   // Persist files to backend once idle for 3s when not generating
+//   const flushAutoSave = useCallback(async () => {
+//     if (!projectId || projectId === "undefined") return;
+//     if (isStreamingRef.current) return;
+//     if (!hasUnsavedChangesRef.current || isSavingRef.current) return;
+
+//     isSavingRef.current = true;
+//     setAutoSaveState("saving");
+//     const filesToSave = latestFilesRef.current;
+//     hasUnsavedChangesRef.current = false;
+
+//     try {
+//       await api.put(`${API_URL}/${projectId}/files`, { files: filesToSave });
+//       await api
+//         .post(`${EXECUTOR_URL}/sandboxes/${projectId}/sync`, { files: filesToSave })
 //         .catch(() => {});
-//     }, 800);
-//   };
+//       setAutoSaveState(hasUnsavedChangesRef.current ? "dirty" : "saved");
+//     } catch {
+//       hasUnsavedChangesRef.current = true;
+//       setAutoSaveState("dirty");
+//     } finally {
+//       isSavingRef.current = false;
+//     }
+//   }, [projectId]);
+
+//   const scheduleAutoSave = useCallback(() => {
+//     clearTimeout(autoSaveTimerRef.current);
+//     hasUnsavedChangesRef.current = true;
+//     setAutoSaveState("dirty");
+
+//     if (isStreamingRef.current) return;
+
+//     autoSaveTimerRef.current = setTimeout(() => {
+//       flushAutoSave();
+//     }, AUTO_SAVE_DELAY_MS);
+//   }, [flushAutoSave]);
 
 //   // Load/refresh project state from API
 //   const fetchProject = async () => {
 //     if (!projectId || projectId === "undefined") return;
 //     try {
 //       const { data } = await api.get(`${API_URL}/${projectId}`);
-//       setProject(data);
+
+//       const isActive = ACTIVE_STREAM_STATUSES.includes(data.status);
+//       const isStale =
+//         isActive && Date.now() - lastActivityRef.current > STALE_GENERATION_MS;
+
+//       const normalizedProject = isStale
+//         ? {
+//             ...data,
+//             status: "failed",
+//             currentFile: null,
+//             error:
+//               data.error ||
+//               "Generation timed out or was interrupted before completion.",
+//           }
+//         : data;
+
+//       setProject(normalizedProject);
+
 //       if (data.files && Object.keys(data.files).length > 0) {
 //         setFiles((prev) => {
+//           if (!isActive && hasUnsavedChangesRef.current) {
+//             return prev;
+//           }
 //           const merged = { ...data.files };
 //           for (const [k, v] of Object.entries(prev)) {
 //             if (
-//               ACTIVE_STREAM_STATUSES.includes(data.status) &&
+//               isActive &&
+//               !isStale &&
 //               typeof v === "string" &&
 //               typeof merged[k] === "string" &&
 //               v.length > merged[k].length
@@ -84,6 +182,12 @@
 //           }
 //           return merged;
 //         });
+
+//         const currentActivePath = normalizeFilePath(normalizedProject.currentFile);
+//         if (isActive && !isStale && currentActivePath && !manualTabPickRef.current) {
+//           focusGeneratedFile(currentActivePath);
+//           return;
+//         }
 
 //         setActiveFile((prevActive) => {
 //           if (data.files[prevActive]) return prevActive;
@@ -116,6 +220,8 @@
 //     enabled: Boolean(projectId) && isStreamingStatus,
 //     baseUrl: STREAM_BASE_URL,
 //     onPlan: (data) => {
+//       markActivity();
+//       manualTabPickRef.current = false;
 //       setProject((prev) =>
 //         prev
 //           ? {
@@ -129,43 +235,65 @@
 //       if (data?.files && typeof data.files === "object") {
 //         const plainInit = {};
 //         for (const [p, entry] of Object.entries(data.files)) {
-//           plainInit[p] =
+//           const cleanPath = normalizeFilePath(p);
+//           if (!cleanPath) continue;
+//           plainInit[cleanPath] =
 //             typeof entry === "string" ? entry : entry?.content || "";
 //         }
 //         setFiles((prev) => ({ ...plainInit, ...prev }));
 //       }
 //     },
 //     onStatusChange: (data) => {
+//       markActivity();
+//       if (data?.status === "generating" || data?.status === "revising") {
+//         manualTabPickRef.current = false;
+//       }
+//       const nextCurrentFile =
+//         data?.currentFile !== undefined
+//           ? normalizeFilePath(data.currentFile) || null
+//           : undefined;
+
 //       setProject((prev) =>
 //         prev
 //           ? {
 //               ...prev,
 //               status: data?.status ?? prev.status,
 //               currentFile:
-//                 data?.currentFile !== undefined
-//                   ? data.currentFile
-//                   : prev.currentFile,
+//                 nextCurrentFile !== undefined ? nextCurrentFile : prev.currentFile,
 //             }
 //           : prev
 //       );
-//     },
-//     onFileStart: (filePath) => {
-//       setProject((prev) => (prev ? { ...prev, currentFile: filePath } : prev));
-//       setOpenTabs((prev) =>
-//         prev.includes(filePath) ? prev : [...prev, filePath]
-//       );
-//       if (!manualTabPickRef.current) {
-//         setActiveFile(filePath);
-//         setCenterTab("code");
+
+//       if (
+//         nextCurrentFile &&
+//         ["generating", "testing", "revising"].includes(
+//           data?.status || project?.status
+//         )
+//       ) {
+//         focusGeneratedFile(nextCurrentFile);
 //       }
 //     },
-//     onFileChunk: (filePath, partialContent) => {
+//     onFileStart: (rawFilePath) => {
+//       markActivity();
+//       const filePath = normalizeFilePath(rawFilePath);
+//       if (!filePath) return;
+//       setProject((prev) => (prev ? { ...prev, currentFile: filePath } : prev));
+//       focusGeneratedFile(filePath);
+//     },
+//     onFileChunk: (rawFilePath, partialContent) => {
+//       markActivity();
+//       const filePath = normalizeFilePath(rawFilePath);
+//       if (!filePath) return;
 //       setFiles((prev) => ({
 //         ...prev,
 //         [filePath]: partialContent,
 //       }));
+//       focusGeneratedFile(filePath);
 //     },
-//     onFileComplete: (filePath, finalContent) => {
+//     onFileComplete: (rawFilePath, finalContent) => {
+//       markActivity();
+//       const filePath = normalizeFilePath(rawFilePath);
+//       if (!filePath) return;
 //       setFiles((prev) => ({
 //         ...prev,
 //         [filePath]: finalContent,
@@ -213,10 +341,30 @@
 //     },
 //   });
 
+//   const activeStreamingFiles = isStreamingStatus ? streamingFiles : {};
+
+//   // When generation stops/completes, kick off the 3s auto-save if edits are pending
+//   useEffect(() => {
+//     if (!isStreamingStatus && hasUnsavedChangesRef.current) {
+//       clearTimeout(autoSaveTimerRef.current);
+//       autoSaveTimerRef.current = setTimeout(() => {
+//         flushAutoSave();
+//       }, AUTO_SAVE_DELAY_MS);
+//     }
+//   }, [isStreamingStatus, flushAutoSave]);
+
 //   useEffect(() => {
 //     manualTabPickRef.current = false;
+//     hasUnsavedChangesRef.current = false;
+//     setAutoSaveState("idle");
+//     clearTimeout(autoSaveTimerRef.current);
+//     clearTimeout(syncTimerRef.current);
+//     lastActivityRef.current = Date.now();
 //     fetchProject();
-//     return () => clearTimeout(syncTimerRef.current);
+//     return () => {
+//       clearTimeout(syncTimerRef.current);
+//       clearTimeout(autoSaveTimerRef.current);
+//     };
 //   }, [projectId]);
 
 //   useEffect(() => {
@@ -226,25 +374,58 @@
 //     return () => clearInterval(interval);
 //   }, [project?.status, isConnected, projectId]);
 
+//   const handleStopGeneration = async () => {
+//     if (!projectId || stoppingGeneration) return;
+//     setStoppingGeneration(true);
+//     try {
+//       await api.post(`${API_URL}/${projectId}/stop`, {});
+//       manualTabPickRef.current = false;
+//       await fetchProject();
+//       toast.success("Generation stopped.");
+//     } catch (err) {
+//       manualTabPickRef.current = false;
+//       setProject((prev) =>
+//         prev
+//           ? {
+//               ...prev,
+//               status: "failed",
+//               currentFile: null,
+//               error:
+//                 err?.response?.data?.error ||
+//                 "Generation stopped by user.",
+//             }
+//           : prev
+//       );
+//       toast("Marked generation as stopped.");
+//     } finally {
+//       setStoppingGeneration(false);
+//     }
+//   };
+
 //   const handleSelectFile = (path) => {
+//     const clean = normalizeFilePath(path);
+//     if (!clean) return;
 //     manualTabPickRef.current = true;
-//     setActiveFile(path);
+//     setActiveFile(clean);
 //     setCenterTab("code");
-//     if (!openTabs.includes(path)) {
-//       setOpenTabs((prev) => [...prev, path]);
+//     if (!openTabs.includes(clean)) {
+//       setOpenTabs((prev) => [...prev, clean]);
 //     }
 //   };
 
 //   const handleSelectTab = (path) => {
+//     const clean = normalizeFilePath(path);
+//     if (!clean) return;
 //     manualTabPickRef.current = true;
-//     setActiveFile(path);
+//     setActiveFile(clean);
 //   };
 
 //   const handleCloseTab = (e, path) => {
 //     e.stopPropagation();
-//     const next = openTabs.filter((t) => t !== path);
+//     const clean = normalizeFilePath(path);
+//     const next = openTabs.filter((t) => t !== clean);
 //     setOpenTabs(next);
-//     if (activeFile === path && next.length > 0) {
+//     if (activeFile === clean && next.length > 0) {
 //       setActiveFile(next[next.length - 1]);
 //     }
 //   };
@@ -254,61 +435,65 @@
 //       "Enter new file path (e.g. /client/components/Stats.js):"
 //     );
 //     if (!newPath) return;
-//     const clean = newPath.startsWith("/") ? newPath : `/${newPath}`;
+//     const clean = normalizeFilePath(newPath);
+//     if (!clean) return;
 //     setFiles((prev) => {
 //       const next = { ...prev, [clean]: "// New file\n" };
+//       latestFilesRef.current = next;
 //       syncFilesToSandbox(next);
 //       return next;
 //     });
+//     scheduleAutoSave();
 //     handleSelectFile(clean);
 //   };
 
 //   const handleDeleteFile = (path) => {
+//     const clean = normalizeFilePath(path);
 //     setFiles((prev) => {
 //       const copy = { ...prev };
-//       delete copy[path];
+//       delete copy[clean];
+//       latestFilesRef.current = copy;
 //       syncFilesToSandbox(copy);
 //       return copy;
 //     });
-//     setOpenTabs((prev) => prev.filter((t) => t !== path));
+//     setOpenTabs((prev) => prev.filter((t) => t !== clean));
+//     scheduleAutoSave();
 //   };
 
 //   const handleEditorUpdateFile = (path, content) => {
+//     if (isStreamingRef.current) return;
+//     const clean = normalizeFilePath(path);
+//     if (!clean) return;
 //     setFiles((prev) => {
-//       const next = { ...prev, [path]: content };
+//       const next = { ...prev, [clean]: content };
+//       latestFilesRef.current = next;
 //       syncFilesToSandbox(next);
 //       return next;
 //     });
+//     scheduleAutoSave();
 //   };
 
 //   const handleSandboxFileChange = ({ event, path, content }) => {
 //     if (!path) return;
-//     const normalized = path.startsWith("/") ? path : `/${path}`;
+//     const normalized = normalizeFilePath(path);
+//     if (!normalized) return;
 
 //     if (event === "unlink") {
 //       setFiles((prev) => {
 //         const copy = { ...prev };
 //         delete copy[normalized];
+//         latestFilesRef.current = copy;
 //         return copy;
 //       });
 //       setOpenTabs((prev) => prev.filter((t) => t !== normalized));
+//       scheduleAutoSave();
 //     } else if (typeof content === "string") {
-//       setFiles((prev) => ({ ...prev, [normalized]: content }));
-//     }
-//   };
-
-//   const handleSaveFiles = async () => {
-//     setSaving(true);
-//     try {
-//       await api.put(`${API_URL}/${projectId}/files`, { files });
-//       await api
-//         .post(`${EXECUTOR_URL}/sandboxes/${projectId}/sync`, { files })
-//         .catch(() => {});
-//       toast.success("Workspace saved & synced!");
-//     } catch {
-//       toast.error("Failed to save files");
-//     } finally {
-//       setSaving(false);
+//       setFiles((prev) => {
+//         const next = { ...prev, [normalized]: content };
+//         latestFilesRef.current = next;
+//         return next;
+//       });
+//       scheduleAutoSave();
 //     }
 //   };
 
@@ -328,6 +513,7 @@
 //     if (!projectId || publishing) return;
 //     setPublishing(true);
 //     try {
+//       await flushAutoSave();
 //       const { data } = await api.post(`${API_URL}/${projectId}/publish`, {});
 //       const resolvedUrl =
 //         data?.url ||
@@ -385,9 +571,11 @@
 //       }
 //       setFiles((prev) => {
 //         const next = { ...prev, [activeFile]: data.updatedFileCode };
+//         latestFilesRef.current = next;
 //         syncFilesToSandbox(next);
 //         return next;
 //       });
+//       scheduleAutoSave();
 //       toast.success(data.summary || "Inline AI edit applied!");
 //       return true;
 //     } catch (err) {
@@ -399,6 +587,7 @@
 //   const handleApproveBuild = async () => {
 //     try {
 //       manualTabPickRef.current = false;
+//       lastActivityRef.current = Date.now();
 //       await api.post(`${API_URL}/${projectId}/approve-build`, {});
 //       toast.success("Building & verifying full-stack application...");
 //       fetchProject();
@@ -420,6 +609,7 @@
 //         setProject(data);
 //       } else {
 //         manualTabPickRef.current = false;
+//         lastActivityRef.current = Date.now();
 //         await api.post(`${API_URL}/${projectId}/revise`, {
 //           prompt: text,
 //         });
@@ -467,12 +657,10 @@
 //         setCenterTab={setCenterTab}
 //         showTerminal={showTerminal}
 //         setShowTerminal={setShowTerminal}
-//         saving={saving}
-//         onSave={handleSaveFiles}
+//         autoSaveState={autoSaveState}
 //         exportingZip={exportingZip}
 //         hasFiles={Object.keys(files).length > 0}
 //         onExportZip={handleExportZip}
-//         publishing={publishing}
 //         onPublish={handlePublish}
 //       />
 
@@ -480,8 +668,9 @@
 //         <IdeFileExplorer
 //           files={files}
 //           filesGenerated={project.filesGenerated || []}
-//           currentFile={project.currentFile}
-//           streamingFiles={streamingFiles}
+//           currentFile={isStreamingStatus ? project.currentFile : null}
+//           streamingFiles={activeStreamingFiles}
+//           isActiveStream={isStreamingStatus}
 //           activeFile={activeFile}
 //           centerTab={centerTab}
 //           onSelectFile={handleSelectFile}
@@ -494,7 +683,8 @@
 //           projectId={projectId}
 //           gatewayUrl={GATEWAY_URL}
 //           files={files}
-//           streamingFiles={streamingFiles}
+//           streamingFiles={activeStreamingFiles}
+//           isActiveStream={isStreamingStatus}
 //           isStreamConnected={isConnected}
 //           openTabs={openTabs}
 //           activeFile={activeFile}
@@ -511,7 +701,9 @@
 //         <IdeAgentSidebar
 //           project={project}
 //           sendingChat={sendingChat}
+//           stopping={stoppingGeneration}
 //           onSendChat={handleSendChat}
+//           onStopGeneration={handleStopGeneration}
 //           onApproveBuild={handleApproveBuild}
 //         />
 //       </div>
@@ -603,17 +795,18 @@
 //   );
 // }
 
-
-
-
-
-
-
-
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
-import { Loader2, Check, Copy, ExternalLink, Globe, X } from "lucide-react";
+import {
+  Loader2,
+  Check,
+  Copy,
+  ExternalLink,
+  Globe,
+  X,
+  Radio,
+} from "lucide-react";
 import api from "../api/api";
 import { exportProjectAsZip } from "../utils/exportProjectZip.js";
 import { useProjectStream } from "../hooks/useProjectStream";
@@ -641,6 +834,13 @@ const ACTIVE_STREAM_STATUSES = [
 const STALE_GENERATION_MS = 2 * 60 * 1000;
 const AUTO_SAVE_DELAY_MS = 3000;
 
+function normalizeFilePath(filePath) {
+  if (!filePath || typeof filePath !== "string") return "";
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
 export default function WorkspaceIDE() {
   const { id: projectId } = useParams();
   const navigate = useNavigate();
@@ -658,6 +858,7 @@ export default function WorkspaceIDE() {
   const [activeFile, setActiveFile] = useState("/client/App.js");
   const [centerTab, setCenterTab] = useState("preview");
   const [showTerminal, setShowTerminal] = useState(true);
+  const [followActiveFile, setFollowActiveFile] = useState(true);
   const [autoSaveState, setAutoSaveState] = useState("idle"); // "idle" | "dirty" | "saving" | "saved"
   const [exportingZip, setExportingZip] = useState(false);
   const [publishing, setPublishing] = useState(false);
@@ -678,6 +879,30 @@ export default function WorkspaceIDE() {
   const markActivity = () => {
     lastActivityRef.current = Date.now();
   };
+
+  const setAutoFollowMode = useCallback((enabled) => {
+    manualTabPickRef.current = !enabled;
+    setFollowActiveFile(enabled);
+  }, []);
+
+  const focusGeneratedFile = useCallback(
+    (rawPath) => {
+      const cleanPath = normalizeFilePath(rawPath);
+      if (!cleanPath) return;
+
+      setOpenTabs((prev) =>
+        prev.includes(cleanPath) ? prev : [...prev, cleanPath]
+      );
+
+      if (followActiveFile && !manualTabPickRef.current) {
+        setActiveFile((prevActive) =>
+          prevActive === cleanPath ? prevActive : cleanPath
+        );
+        setCenterTab("code");
+      }
+    },
+    [followActiveFile]
+  );
 
   // Debounced sync: Code Editor -> Executor Sandbox Disk
   const syncFilesToSandbox = useCallback(
@@ -773,6 +998,20 @@ export default function WorkspaceIDE() {
           return merged;
         });
 
+        const currentActivePath = normalizeFilePath(
+          normalizedProject.currentFile
+        );
+        if (
+          isActive &&
+          !isStale &&
+          currentActivePath &&
+          followActiveFile &&
+          !manualTabPickRef.current
+        ) {
+          focusGeneratedFile(currentActivePath);
+          return;
+        }
+
         setActiveFile((prevActive) => {
           if (data.files[prevActive]) return prevActive;
           const first = data.files["/client/App.js"]
@@ -805,6 +1044,7 @@ export default function WorkspaceIDE() {
     baseUrl: STREAM_BASE_URL,
     onPlan: (data) => {
       markActivity();
+      setAutoFollowMode(true);
       setProject((prev) =>
         prev
           ? {
@@ -818,7 +1058,9 @@ export default function WorkspaceIDE() {
       if (data?.files && typeof data.files === "object") {
         const plainInit = {};
         for (const [p, entry] of Object.entries(data.files)) {
-          plainInit[p] =
+          const cleanPath = normalizeFilePath(p);
+          if (!cleanPath) continue;
+          plainInit[cleanPath] =
             typeof entry === "string" ? entry : entry?.content || "";
         }
         setFiles((prev) => ({ ...plainInit, ...prev }));
@@ -826,39 +1068,55 @@ export default function WorkspaceIDE() {
     },
     onStatusChange: (data) => {
       markActivity();
+      if (data?.status === "generating" || data?.status === "revising") {
+        setAutoFollowMode(true);
+      }
+      const nextCurrentFile =
+        data?.currentFile !== undefined
+          ? normalizeFilePath(data.currentFile) || null
+          : undefined;
+
       setProject((prev) =>
         prev
           ? {
               ...prev,
               status: data?.status ?? prev.status,
               currentFile:
-                data?.currentFile !== undefined
-                  ? data.currentFile
-                  : prev.currentFile,
+                nextCurrentFile !== undefined ? nextCurrentFile : prev.currentFile,
             }
           : prev
       );
-    },
-    onFileStart: (filePath) => {
-      markActivity();
-      setProject((prev) => (prev ? { ...prev, currentFile: filePath } : prev));
-      setOpenTabs((prev) =>
-        prev.includes(filePath) ? prev : [...prev, filePath]
-      );
-      if (!manualTabPickRef.current) {
-        setActiveFile(filePath);
-        setCenterTab("code");
+
+      if (
+        nextCurrentFile &&
+        ["generating", "testing", "revising"].includes(
+          data?.status || project?.status
+        )
+      ) {
+        focusGeneratedFile(nextCurrentFile);
       }
     },
-    onFileChunk: (filePath, partialContent) => {
+    onFileStart: (rawFilePath) => {
       markActivity();
+      const filePath = normalizeFilePath(rawFilePath);
+      if (!filePath) return;
+      setProject((prev) => (prev ? { ...prev, currentFile: filePath } : prev));
+      focusGeneratedFile(filePath);
+    },
+    onFileChunk: (rawFilePath, partialContent) => {
+      markActivity();
+      const filePath = normalizeFilePath(rawFilePath);
+      if (!filePath) return;
       setFiles((prev) => ({
         ...prev,
         [filePath]: partialContent,
       }));
+      focusGeneratedFile(filePath);
     },
-    onFileComplete: (filePath, finalContent) => {
+    onFileComplete: (rawFilePath, finalContent) => {
       markActivity();
+      const filePath = normalizeFilePath(rawFilePath);
+      if (!filePath) return;
       setFiles((prev) => ({
         ...prev,
         [filePath]: finalContent,
@@ -876,7 +1134,7 @@ export default function WorkspaceIDE() {
       });
     },
     onGenerationComplete: (data) => {
-      manualTabPickRef.current = false;
+      setAutoFollowMode(true);
       fetchProject();
       setProject((prev) =>
         prev
@@ -891,7 +1149,7 @@ export default function WorkspaceIDE() {
       );
     },
     onGenerationError: (data) => {
-      manualTabPickRef.current = false;
+      setAutoFollowMode(true);
       fetchProject();
       setProject((prev) =>
         prev
@@ -908,6 +1166,23 @@ export default function WorkspaceIDE() {
 
   const activeStreamingFiles = isStreamingStatus ? streamingFiles : {};
 
+  const handleResumeAutoFollow = useCallback(() => {
+    setAutoFollowMode(true);
+
+    const streamingKeys = Object.keys(activeStreamingFiles || {});
+    const targetPath = normalizeFilePath(
+      project?.currentFile || streamingKeys[streamingKeys.length - 1] || ""
+    );
+
+    if (targetPath) {
+      setOpenTabs((prev) =>
+        prev.includes(targetPath) ? prev : [...prev, targetPath]
+      );
+      setActiveFile(targetPath);
+      setCenterTab("code");
+    }
+  }, [activeStreamingFiles, project?.currentFile, setAutoFollowMode]);
+
   // When generation stops/completes, kick off the 3s auto-save if edits are pending
   useEffect(() => {
     if (!isStreamingStatus && hasUnsavedChangesRef.current) {
@@ -919,7 +1194,7 @@ export default function WorkspaceIDE() {
   }, [isStreamingStatus, flushAutoSave]);
 
   useEffect(() => {
-    manualTabPickRef.current = false;
+    setAutoFollowMode(true);
     hasUnsavedChangesRef.current = false;
     setAutoSaveState("idle");
     clearTimeout(autoSaveTimerRef.current);
@@ -930,7 +1205,7 @@ export default function WorkspaceIDE() {
       clearTimeout(syncTimerRef.current);
       clearTimeout(autoSaveTimerRef.current);
     };
-  }, [projectId]);
+  }, [projectId, setAutoFollowMode]);
 
   useEffect(() => {
     if (!project || !isStreamingStatus) return;
@@ -944,11 +1219,11 @@ export default function WorkspaceIDE() {
     setStoppingGeneration(true);
     try {
       await api.post(`${API_URL}/${projectId}/stop`, {});
-      manualTabPickRef.current = false;
+      setAutoFollowMode(true);
       await fetchProject();
       toast.success("Generation stopped.");
     } catch (err) {
-      manualTabPickRef.current = false;
+      setAutoFollowMode(true);
       setProject((prev) =>
         prev
           ? {
@@ -968,24 +1243,29 @@ export default function WorkspaceIDE() {
   };
 
   const handleSelectFile = (path) => {
-    manualTabPickRef.current = true;
-    setActiveFile(path);
+    const clean = normalizeFilePath(path);
+    if (!clean) return;
+    setAutoFollowMode(false);
+    setActiveFile(clean);
     setCenterTab("code");
-    if (!openTabs.includes(path)) {
-      setOpenTabs((prev) => [...prev, path]);
+    if (!openTabs.includes(clean)) {
+      setOpenTabs((prev) => [...prev, clean]);
     }
   };
 
   const handleSelectTab = (path) => {
-    manualTabPickRef.current = true;
-    setActiveFile(path);
+    const clean = normalizeFilePath(path);
+    if (!clean) return;
+    setAutoFollowMode(false);
+    setActiveFile(clean);
   };
 
   const handleCloseTab = (e, path) => {
     e.stopPropagation();
-    const next = openTabs.filter((t) => t !== path);
+    const clean = normalizeFilePath(path);
+    const next = openTabs.filter((t) => t !== clean);
     setOpenTabs(next);
-    if (activeFile === path && next.length > 0) {
+    if (activeFile === clean && next.length > 0) {
       setActiveFile(next[next.length - 1]);
     }
   };
@@ -995,7 +1275,8 @@ export default function WorkspaceIDE() {
       "Enter new file path (e.g. /client/components/Stats.js):"
     );
     if (!newPath) return;
-    const clean = newPath.startsWith("/") ? newPath : `/${newPath}`;
+    const clean = normalizeFilePath(newPath);
+    if (!clean) return;
     setFiles((prev) => {
       const next = { ...prev, [clean]: "// New file\n" };
       latestFilesRef.current = next;
@@ -1007,21 +1288,24 @@ export default function WorkspaceIDE() {
   };
 
   const handleDeleteFile = (path) => {
+    const clean = normalizeFilePath(path);
     setFiles((prev) => {
       const copy = { ...prev };
-      delete copy[path];
+      delete copy[clean];
       latestFilesRef.current = copy;
       syncFilesToSandbox(copy);
       return copy;
     });
-    setOpenTabs((prev) => prev.filter((t) => t !== path));
+    setOpenTabs((prev) => prev.filter((t) => t !== clean));
     scheduleAutoSave();
   };
 
   const handleEditorUpdateFile = (path, content) => {
     if (isStreamingRef.current) return;
+    const clean = normalizeFilePath(path);
+    if (!clean) return;
     setFiles((prev) => {
-      const next = { ...prev, [path]: content };
+      const next = { ...prev, [clean]: content };
       latestFilesRef.current = next;
       syncFilesToSandbox(next);
       return next;
@@ -1031,7 +1315,8 @@ export default function WorkspaceIDE() {
 
   const handleSandboxFileChange = ({ event, path, content }) => {
     if (!path) return;
-    const normalized = path.startsWith("/") ? path : `/${path}`;
+    const normalized = normalizeFilePath(path);
+    if (!normalized) return;
 
     if (event === "unlink") {
       setFiles((prev) => {
@@ -1141,7 +1426,7 @@ export default function WorkspaceIDE() {
 
   const handleApproveBuild = async () => {
     try {
-      manualTabPickRef.current = false;
+      setAutoFollowMode(true);
       lastActivityRef.current = Date.now();
       await api.post(`${API_URL}/${projectId}/approve-build`, {});
       toast.success("Building & verifying full-stack application...");
@@ -1163,7 +1448,7 @@ export default function WorkspaceIDE() {
         });
         setProject(data);
       } else {
-        manualTabPickRef.current = false;
+        setAutoFollowMode(true);
         lastActivityRef.current = Date.now();
         await api.post(`${API_URL}/${projectId}/revise`, {
           prompt: text,
@@ -1218,6 +1503,23 @@ export default function WorkspaceIDE() {
         onExportZip={handleExportZip}
         onPublish={handlePublish}
       />
+
+      {isStreamingStatus && !followActiveFile && (
+        <div className="bg-indigo-950/70 border-b border-indigo-500/30 px-4 py-1.5 flex items-center justify-between text-xs text-indigo-200">
+          <span>
+            Viewing <strong className="font-mono">{activeFile}</strong> while
+            generation continues in the background.
+          </span>
+          <button
+            type="button"
+            onClick={handleResumeAutoFollow}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition"
+          >
+            <Radio className="w-3.5 h-3.5" />
+            <span>Follow live file</span>
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 flex overflow-hidden">
         <IdeFileExplorer
